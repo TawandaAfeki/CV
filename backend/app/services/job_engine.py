@@ -43,11 +43,24 @@ def _normalise(value):
     return re.sub(r"\s+", " ", value.lower()).strip()
 
 def _job_text(job: dict) -> str:
-    description = html.unescape(re.sub(r"<[^>]+>", " ", job.get("description", "") or ""))
-    return " ".join(str(job.get(k) or "") for k in (
-        "title", "company", "location", "work_arrangement", "employment_type",
-        "industry", "category", "description"
-    )) if k != "description" else description
+    description = html.unescape(
+        re.sub(r"<[^>]+>", " ", job.get("description", "") or "")
+    )
+
+    fields = (
+        "title",
+        "company",
+        "location",
+        "work_arrangement",
+        "employment_type",
+        "industry",
+        "category",
+    )
+
+    parts = [str(job.get(k) or "") for k in fields]
+    parts.append(description)
+
+    return " ".join(parts)
 
 def _is_remote(job: dict) -> bool:
     value = _normalise(
