@@ -111,7 +111,11 @@ async def search(user=Depends(current_user)):
     if not prefs.get("job_titles"):
         raise HTTPException(400, "Add target job titles before searching.")
 
-    jobs = await collect_jobs(prefs)
+    print("SEARCH DEBUG: Starting job collection", flush=True)
+
+jobs = await collect_jobs(prefs)
+
+print(f"SEARCH DEBUG: Collected {len(jobs)} jobs", flush=True)
     assessed = []
     for job in jobs:
         assessment = assess_job(job, profile, prefs)
