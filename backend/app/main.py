@@ -113,7 +113,9 @@ async def search(user=Depends(current_user)):
 
     print("SEARCH DEBUG: Starting job collection", flush=True)
 
-jobs = await collect_jobs(prefs)
+    jobs = await collect_jobs(prefs)
+
+    print(f"SEARCH DEBUG: Collected {len(jobs)} jobs", flush=True)
 
 print(f"SEARCH DEBUG: Collected {len(jobs)} jobs", flush=True)
     assessed = []
