@@ -12,7 +12,6 @@ from supabase import create_client
 
 from app.config import SUPABASE_URL, SUPABASE_SERVICE_ROLE_KEY, FRONTEND_ORIGIN
 from app.auth import current_user, admin_client, require_admin
-from app.services.job_engine import collect_jobs, assess_job
 
 logger = logging.getLogger(__name__)
 
