@@ -3,26 +3,31 @@ export const supabase=createClient(import.meta.env.VITE_SUPABASE_URL,import.meta
 export const API = (import.meta.env.VITE_API_BASE_URL || '').replace(/\/$/, '');
 export async function api(path: string, options: RequestInit = {}) {
   const { data, error } = await supabase.auth.getSession();
-  const token = data.session?.access_token;
 
-  console.log("Supabase session exists:", Boolean(data.session));
-  console.log("Access token exists:", Boolean(token));
-  console.log("Session error:", error?.message || "None");
-
-  const r = await fetch(API + path, {
-    ...options,
-    headers: {
-      "Content-Type": "application/json",
-      ...(token ? { Authorization: `Bearer ${token}` } : {}),
-      ...(options.headers || {}),
-    },
-  });
-
-  if (!r.ok) {
-    const e = await r.json().catch(() => ({}));
-    throw new Error(e.detail || "Request failed");
+  if (error) {
+    throw new Error("Could not retrieve login session: " + error.message);
   }
 
-  return r;
+  const token = data.session?.access_token;
+
+  if (!token) {
+    throw new Error("No access token available. Please sign in again.");
+  }
+
+  const headers = new Headers(options.headers);
+  headers.set("Content-Type", "application/json");
+  headers.set("Authorization", `Bearer ${token}`);
+
+  const response = await fetch(API + path, {
+    ...options,
+    headers,
+  });
+
+  if (!response.ok) {
+    const result = await response.json().catch(() => ({}));
+    throw new Error(result.detail || "Request failed");
+  }
+
+  return response;
 }
 export const lines=(s:string)=>s.split('\\n').map(x=>x.trim()).filter(Boolean);
