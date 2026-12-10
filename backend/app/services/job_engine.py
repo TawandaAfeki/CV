@@ -1,274 +1,370 @@
-from fastapi import FastAPI, Depends, HTTPException
-from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import StreamingResponse
-from pydantic import BaseModel, EmailStr, Field
-from typing import Optional
-from io import BytesIO
+import html
 import logging
+import re
+from typing import Iterable
 
-from docx import Document
-from docx.shared import Pt
-from supabase import create_client
-
-from app.config import SUPABASE_URL, SUPABASE_SERVICE_ROLE_KEY, FRONTEND_ORIGIN
-from app.auth import current_user, admin_client, require_admin
+import httpx
+from app.config import ADZUNA_APP_ID, ADZUNA_APP_KEY
 
 logger = logging.getLogger(__name__)
 
-app = FastAPI(title="CV Job Finder API")
-app.add_middleware(
-    CORSMiddleware,
-    allow_origins=[x.strip() for x in FRONTEND_ORIGIN.split(",") if x.strip()]
-    if FRONTEND_ORIGIN != "*" else ["*"],
-    allow_credentials=True,
-    allow_methods=["*"],
-    allow_headers=["*"],
+# These are grammatical filler words only. Occupational words are deliberately retained.
+STOPWORDS = {
+    "and", "or", "the", "a", "an", "of", "for", "to", "in", "with", "at",
+    "by", "from", "on", "as", "is", "are", "be", "this", "that", "you",
+    "your", "our", "their", "we", "will", "can", "may", "must", "should",
+    "including", "such", "other", "all", "any", "per", "etc",
+}
+REMOTE_TERMS = ("remote", "work from home", "distributed", "anywhere")
+GLOBAL_TERMS = (
+    "worldwide", "anywhere", "global", "all countries", "africa",
+    "south africa", "emea",
 )
+LOCAL_TERMS = ("south africa", "johannesburg", "gauteng", "cape town", "durban", "pretoria")
 
-def db():
-    return create_client(SUPABASE_URL, SUPABASE_SERVICE_ROLE_KEY)
+def tokens(text: str) -> set[str]:
+    return set(re.findall(r"[a-z][a-z0-9+#.]{1,}", (text or "").lower()))
 
-class Profile(BaseModel):
-    full_name: str = ""
-    phone: str = ""
-    location: str = ""
-    headline: str = ""
-    professional_summary: str = ""
-    years_experience: float = 0
-    skills: list[str] = Field(default_factory=list)
-    qualifications: list[dict] = Field(default_factory=list)
-    employment_history: list[dict] = Field(default_factory=list)
-    certifications: list[str] = Field(default_factory=list)
-    cv_storage_path: Optional[str] = None
+def _clean_list(values: Iterable[str] | None) -> list[str]:
+    if not values:
+        return []
+    if isinstance(values, str):
+        values = values.splitlines()
+    return [str(v).strip() for v in values if str(v).strip()]
 
-class Preferences(BaseModel):
-    job_titles: list[str] = Field(default_factory=list)
-    locations: list[str] = Field(default_factory=list)
-    work_arrangements: list[str] = Field(default_factory=lambda: ["Remote", "Hybrid", "On-site"])
-    employment_types: list[str] = Field(default_factory=lambda: ["Permanent", "Contract"])
-    industries: list[str] = Field(default_factory=list)
-    min_salary: Optional[float] = None
-    currency: str = "ZAR"
+def _normalise(value: str) -> str:
+    return re.sub(r"\s+", " ", (value or "").lower()).strip()
 
-class Invite(BaseModel):
-    email: EmailStr
-    full_name: str = ""
+def _job_text(job: dict) -> str:
+    description = html.unescape(re.sub(r"<[^>]+>", " ", job.get("description", "") or ""))
+    return " ".join(str(job.get(k) or "") for k in (
+        "title", "company", "location", "work_arrangement", "employment_type",
+        "industry", "category", "description"
+    )) if k != "description" else description
 
-class Access(BaseModel):
-    banned: bool
+def _is_remote(job: dict) -> bool:
+    value = _normalise(
+        f"{job.get('work_arrangement', '')} {job.get('location', '')} "
+        f"{(job.get('description') or '')[:1600]}"
+    )
+    return any(term in value for term in REMOTE_TERMS)
 
-@app.get("/")
-def root():
-    return {"service": "CV Job Finder API", "status": "running"}
+def _location_is_eligible(job: dict, preferred_locations: list[str]) -> bool:
+    """Reject only clearly incompatible location restrictions; unknown remote scope stays reviewable."""
+    if not preferred_locations:
+        return True
+    location = _normalise(job.get("location") or "")
+    wanted = [_normalise(x) for x in preferred_locations]
+    if any(x and (x in location or location in x) for x in wanted):
+        return True
+    if _is_remote(job):
+        if any(term in location for term in GLOBAL_TERMS):
+            return True
+        # Generic remote listings do not state candidate-country eligibility.
+        if location in {"remote", "anywhere", "worldwide", "global", "not specified"} or not location:
+            return True
+        # If the source gives a specific different country/region, don't assume eligibility.
+        if any(term in location for term in ("usa", "united states", "canada", "uk", "united kingdom", "europe", "asia", "australia")):
+            return False
+        # Ambiguous regions or labels are retained rather than silently excluded.
+        return True
+    return False
 
-@app.get("/health")
-def health():
-    return {"ok": True}
-
-@app.get("/me")
-def me(user=Depends(current_user)):
-    return {"id": user.id, "email": user.email, "role": (user.app_metadata or {}).get("role", "user")}
-
-@app.get("/profile")
-def get_profile(user=Depends(current_user)):
-    return db().table("profiles").select("*").eq("id", user.id).maybe_single().execute().data or {}
-
-@app.put("/profile")
-def put_profile(payload: Profile, user=Depends(current_user)):
-    row = payload.model_dump()
-    row["id"] = user.id
-    result = db().table("profiles").upsert(row).execute()
-    return result.data[0] if result.data else {"saved": True}
-
-@app.get("/preferences")
-def get_prefs(user=Depends(current_user)):
-    return db().table("job_preferences").select("*").eq("user_id", user.id).maybe_single().execute().data or {}
-
-@app.put("/preferences")
-def put_prefs(payload: Preferences, user=Depends(current_user)):
-    row = payload.model_dump()
-    row["user_id"] = user.id
-    result = db().table("job_preferences").upsert(row).execute()
-    return result.data[0] if result.data else {"saved": True}
-
-@app.get("/jobs")
-def get_jobs(user=Depends(current_user), limit: int = 100):
-    return (
-        db().table("saved_jobs").select("*").eq("user_id", user.id)
-        .order("match_score", desc=True).limit(min(limit, 200)).execute().data or []
+def _arrangement_is_eligible(job: dict, preferred: list[str]) -> bool:
+    if not preferred:
+        return True
+    arrangement = _normalise(job.get("work_arrangement") or "")
+    if not arrangement:
+        # Missing source metadata is unknown, not proof of a mismatch.
+        return True
+    aliases = {
+        "remote": ("remote", "work from home", "distributed"),
+        "hybrid": ("hybrid",),
+        "on-site": ("on-site", "onsite", "office based", "office-based"),
+        "onsite": ("on-site", "onsite", "office based", "office-based"),
+    }
+    return any(
+        any(term in arrangement for term in aliases.get(_normalise(p), (_normalise(p),)))
+        for p in preferred
     )
 
-@app.post("/search")
-async def search(user=Depends(current_user)):
-    client = db()
-    profile = (
-        client.table("profiles").select("*").eq("id", user.id).maybe_single().execute().data or {}
+def _employment_is_eligible(job: dict, preferred: list[str]) -> bool:
+    if not preferred:
+        return True
+    kind = _normalise(job.get("employment_type") or "")
+    if not kind:
+        return True
+    aliases = {
+        "permanent": ("permanent", "full-time", "full time", "employee"),
+        "full-time": ("full-time", "full time", "permanent"),
+        "contract": ("contract", "contractor", "temporary"),
+        "freelance": ("freelance", "contractor"),
+        "part-time": ("part-time", "part time"),
+        "internship": ("intern", "internship"),
+    }
+    return any(
+        any(alias in kind for alias in aliases.get(_normalise(p), (_normalise(p),)))
+        for p in preferred
     )
-    prefs = (
-        client.table("job_preferences").select("*").eq("user_id", user.id).maybe_single().execute().data or {}
-    )
-    if not prefs.get("job_titles"):
-        raise HTTPException(400, "Add target job titles before searching.")
 
-    jobs = await collect_jobs(prefs)
-    assessed = []
-    for job in jobs:
-        assessment = assess_job(job, profile, prefs)
+def _salary_is_eligible(job: dict, prefs: dict) -> bool:
+    minimum = prefs.get("min_salary")
+    if minimum in (None, ""):
+        return True
+    try:
+        minimum = float(minimum)
+    except (TypeError, ValueError):
+        return True
+    salary_min = job.get("salary_min")
+    salary_max = job.get("salary_max")
+    currency = _normalise(job.get("salary_currency") or "")
+    wanted_currency = _normalise(prefs.get("currency") or "ZAR")
+    # Never compare values in different or unknown currencies.
+    if not currency or currency != wanted_currency:
+        return True
+    try:
+        ceiling = float(salary_max if salary_max not in (None, "") else salary_min)
+    except (TypeError, ValueError):
+        return True
+    return ceiling >= minimum
 
-        # Dynamic relevance gate: no profession-specific title is hardcoded.
-        # Require some title overlap, or stronger skill evidence when title wording differs.
-        title_fit = assessment["title_fit"]
-        matched_skills = assessment["matched_skills"]
-        score = assessment["score"]
-        if title_fit < 0.20 and len(matched_skills) < 2:
-            continue
-        if score < 30:
-            continue
-
-        row = {
-            **job,
-            "user_id": user.id,
-            "match_score": score,
-            "matched_skills": matched_skills,
-            "missing_skills": assessment["missing_skills"],
-        }
-        assessed.append(row)
-
-    # Do not erase a user's previous results when providers return no usable matches.
-    if not assessed:
-        return {
-            "collected": len(jobs),
-            "saved": 0,
-            "message": "No sufficiently relevant jobs were found. Your previous results have been kept.",
-        }
-
-    # Upsert new results first. Only after successful writes, remove stale results for this user.
-    old_rows = (
-        client.table("saved_jobs").select("id,source,external_id")
-        .eq("user_id", user.id).execute().data or []
-    )
-    saved = 0
-    new_keys = set()
-    for row in assessed:
-        key = (row.get("source"), str(row.get("external_id") or row.get("url") or ""))
-        new_keys.add(key)
-        try:
-            result = client.table("saved_jobs").upsert(
-                row, on_conflict="user_id,source,external_id"
-            ).execute()
-            saved += len(result.data or [])
-        except Exception:
-            logger.exception(
-                "Could not save job for user %s (source=%s, external_id=%s)",
-                user.id, row.get("source"), row.get("external_id")
-            )
-            raise HTTPException(500, "A job result could not be saved. Previous results were retained.")
-
-    stale_ids = [
-        row["id"] for row in old_rows
-        if (row.get("source"), str(row.get("external_id") or "")) not in new_keys
-        and row.get("id") is not None
-    ]
-    for start in range(0, len(stale_ids), 100):
-        client.table("saved_jobs").delete().in_("id", stale_ids[start:start + 100]).eq(
-            "user_id", user.id
-        ).execute()
-
-    client.table("search_runs").insert({
-        "user_id": user.id,
-        "search_terms": prefs["job_titles"],
-        "results_count": saved,
-    }).execute()
-    return {"collected": len(jobs), "saved": saved}
-
-@app.get("/admin/users")
-def users(user=Depends(current_user)):
-    require_admin(user)
-    result = admin_client().auth.admin.list_users()
-    items = result if isinstance(result, list) else getattr(result, "users", [])
+def filter_jobs(jobs: list[dict], prefs: dict) -> list[dict]:
+    locations = _clean_list(prefs.get("locations"))
+    arrangements = _clean_list(prefs.get("work_arrangements"))
+    employment_types = _clean_list(prefs.get("employment_types"))
     return [
-        {
-            "id": item.id,
-            "email": item.email,
-            "created_at": str(item.created_at),
-            "banned_until": str(item.banned_until) if getattr(item, "banned_until", None) else None,
-            "role": (item.app_metadata or {}).get("role", "user"),
-        }
-        for item in items
+        job for job in jobs
+        if _location_is_eligible(job, locations)
+        and _arrangement_is_eligible(job, arrangements)
+        and _employment_is_eligible(job, employment_types)
+        and _salary_is_eligible(job, prefs)
     ]
 
-@app.post("/admin/invite")
-def invite(payload: Invite, user=Depends(current_user)):
-    require_admin(user)
-    try:
-        result = admin_client().auth.admin.invite_user_by_email(
-            payload.email, options={"data": {"full_name": payload.full_name}}
-        )
-        return {"id": result.user.id, "email": result.user.email, "invited": True}
-    except Exception as error:
-        logger.exception("Invitation failed")
-        raise HTTPException(400, "Invitation failed. Check the server logs.")
+def _title_fit(job_title: str, target_titles: list[str]) -> float:
+    job_tokens = tokens(job_title) - STOPWORDS
+    if not job_tokens or not target_titles:
+        return 0.0
+    best = 0.0
+    for target in target_titles:
+        target_tokens = tokens(target) - STOPWORDS
+        if not target_tokens:
+            continue
+        # Recall against requested title: all important target words matter.
+        recall = len(job_tokens & target_tokens) / len(target_tokens)
+        # Precision prevents a very broad title from matching a narrow target by one word.
+        precision = len(job_tokens & target_tokens) / len(job_tokens)
+        overlap = 2 * recall * precision / (recall + precision) if recall + precision else 0.0
+        best = max(best, 0.7 * recall + 0.3 * overlap)
+    return min(1.0, best)
 
-@app.patch("/admin/users/{uid}/access")
-def access(uid: str, payload: Access, user=Depends(current_user)):
-    require_admin(user)
-    if uid == user.id:
-        raise HTTPException(400, "You cannot suspend your own admin account.")
-    try:
-        admin_client().auth.admin.update_user_by_id(
-            uid, {"ban_duration": "876000h" if payload.banned else "none"}
-        )
-        return {"id": uid, "banned": payload.banned}
-    except Exception:
-        logger.exception("User access update failed for %s", uid)
-        raise HTTPException(400, "Access update failed. Check the server logs.")
+def _skill_matches(profile: dict, job_words: set[str]) -> tuple[list[str], list[str], float]:
+    skills = _clean_list(profile.get("skills"))
+    matched, missing = [], []
+    for skill in skills:
+        skill_tokens = tokens(skill)
+        if skill_tokens and skill_tokens.issubset(job_words):
+            matched.append(skill)
+        else:
+            missing.append(skill)
+    fit = len(matched) / len(skills) if skills else 0.0
+    return matched, missing, fit
 
-@app.get("/jobs/{job_id}/tailored-cv")
-def tailored_cv(job_id: str, user=Depends(current_user)):
-    client = db()
-    job = (
-        client.table("saved_jobs").select("*").eq("id", job_id)
-        .eq("user_id", user.id).maybe_single().execute().data
+def _profile_qualification_text(profile: dict) -> str:
+    parts = []
+    for item in profile.get("qualifications") or []:
+        if isinstance(item, dict):
+            parts.extend(str(v) for v in item.values() if v)
+        else:
+            parts.append(str(item))
+    parts.extend(_clean_list(profile.get("certifications")))
+    return " ".join(parts)
+
+def _experience_fit(job_text: str, profile: dict) -> float | None:
+    """Only score experience when the vacancy states a recognisable years requirement."""
+    patterns = [
+        r"(\d{1,2})\s*\+?\s*years?\s+(?:of\s+)?experience",
+        r"minimum\s+of\s+(\d{1,2})\s+years?",
+        r"at\s+least\s+(\d{1,2})\s+years?",
+    ]
+    required = []
+    for pattern in patterns:
+        required.extend(int(x) for x in re.findall(pattern, job_text, flags=re.I))
+    if not required:
+        return None
+    try:
+        candidate_years = float(profile.get("years_experience") or 0)
+    except (TypeError, ValueError):
+        candidate_years = 0.0
+    needed = min(required)
+    return min(1.0, candidate_years / needed) if needed > 0 else None
+
+def assess_job(job: dict, profile: dict, prefs: dict) -> dict:
+    """Return an explainable, profession-independent suitability assessment."""
+    text = _job_text(job)
+    job_words = tokens(text)
+    target_titles = _clean_list(prefs.get("job_titles"))
+    title_fit = _title_fit(job.get("title", ""), target_titles)
+
+    matched, missing, skill_fit = _skill_matches(profile, job_words)
+    qualification_text = _profile_qualification_text(profile)
+    qualification_tokens = tokens(qualification_text) - STOPWORDS
+    job_requirement_tokens = tokens(text) - STOPWORDS
+    qualification_fit = (
+        len(qualification_tokens & job_requirement_tokens) / len(qualification_tokens)
+        if qualification_tokens else None
     )
-    if not job:
-        raise HTTPException(404, "Job not found.")
-    profile = (
-        client.table("profiles").select("*").eq("id", user.id).maybe_single().execute().data or {}
-    )
-    doc = Document()
-    doc.styles["Normal"].font.name = "Aptos"
-    doc.styles["Normal"].font.size = Pt(10)
-    doc.add_heading(profile.get("full_name") or "Candidate", 0)
-    doc.add_paragraph(" | ".join(
-        value for value in [user.email, profile.get("phone"), profile.get("location")] if value
-    ))
-    doc.add_heading(profile.get("headline") or "Professional Profile", 1)
-    if profile.get("professional_summary"):
-        doc.add_paragraph(profile["professional_summary"])
-    doc.add_heading("Target role", 1)
-    doc.add_paragraph(f'{job["title"]} | {job["company"]}')
-    if profile.get("skills"):
-        doc.add_heading("Skills", 1)
-        doc.add_paragraph(", ".join(profile["skills"]))
-    for title, key in [("Employment history", "employment_history"), ("Education", "qualifications")]:
-        entries = profile.get(key) or []
-        if entries:
-            doc.add_heading(title, 1)
-            for item in entries:
-                doc.add_heading(
-                    f'{item.get("job_title", item.get("qualification", ""))} | '
-                    f'{item.get("company", item.get("institution", ""))}', 2
+
+    experience_fit = _experience_fit(text, profile)
+    industry_terms = _clean_list(prefs.get("industries"))
+    industry_fit = None
+    if industry_terms:
+        industry_fit = 1.0 if any(tokens(term) & job_words for term in industry_terms) else 0.0
+
+    # Redistribute weights across dimensions with evidence. Missing job/profile data
+    # is omitted, not treated as a perfect match.
+    components = [(0.35, title_fit)]
+    if _clean_list(profile.get("skills")):
+        components.append((0.35, skill_fit))
+    if qualification_fit is not None:
+        components.append((0.10, qualification_fit))
+    if experience_fit is not None:
+        components.append((0.15, experience_fit))
+    if industry_fit is not None:
+        components.append((0.05, industry_fit))
+    weight_total = sum(weight for weight, _ in components)
+    score = round(100 * sum(weight * value for weight, value in components) / weight_total, 1) if weight_total else 0.0
+
+    # A job with no meaningful title overlap must not score as a strong occupational match.
+    if title_fit < 0.20:
+        score = min(score, 29.0)
+    elif title_fit < 0.35:
+        score = min(score, 49.0)
+
+    reasons = []
+    if title_fit >= 0.6:
+        reasons.append("Job title closely matches a preferred role.")
+    elif title_fit >= 0.35:
+        reasons.append("Job title partially matches a preferred role.")
+    else:
+        reasons.append("Job title has limited overlap with preferred roles.")
+    if matched:
+        reasons.append(f"Matched skills: {', '.join(matched[:6])}.")
+    if missing:
+        reasons.append(f"Profile skills not found in the listing: {', '.join(missing[:6])}.")
+    if experience_fit is None:
+        reasons.append("The listing does not state a clear years-of-experience requirement.")
+    else:
+        reasons.append("Experience fit is estimated from the stated years requirement.")
+
+    return {
+        "score": score,
+        "matched_skills": matched[:20],
+        "missing_skills": missing[:20],
+        "title_fit": round(title_fit, 3),
+        "reasons": reasons,
+    }
+
+def score_job(job: dict, profile: dict, prefs: dict):
+    """Backward-compatible wrapper for existing callers."""
+    result = assess_job(job, profile, prefs)
+    return result["score"], result["matched_skills"], result["missing_skills"]
+
+async def collect_jobs(prefs: dict) -> list[dict]:
+    titles = _clean_list(prefs.get("job_titles"))
+    locations = _clean_list(prefs.get("locations")) or ["South Africa"]
+    if not titles:
+        return []
+
+    jobs: list[dict] = []
+    async with httpx.AsyncClient(timeout=25, follow_redirects=True) as client:
+        if ADZUNA_APP_ID and ADZUNA_APP_KEY:
+            for title in titles[:5]:
+                for location in locations[:3]:
+                    try:
+                        response = await client.get(
+                            "https://api.adzuna.com/v1/api/jobs/za/search/1",
+                            params={
+                                "app_id": ADZUNA_APP_ID, "app_key": ADZUNA_APP_KEY,
+                                "results_per_page": 50, "what": title, "where": location,
+                            },
+                        )
+                        response.raise_for_status()
+                        for item in response.json().get("results", []):
+                            jobs.append({
+                                "source": "Adzuna",
+                                "external_id": str(item.get("id", "")),
+                                "title": item.get("title", ""),
+                                "company": (item.get("company") or {}).get("display_name", ""),
+                                "location": (item.get("location") or {}).get("display_name", ""),
+                                "description": item.get("description", ""),
+                                "url": item.get("redirect_url", ""),
+                                "work_arrangement": "",
+                                "employment_type": item.get("contract_type") or item.get("contract_time") or "",
+                                "salary_min": item.get("salary_min"),
+                                "salary_max": item.get("salary_max"),
+                                "salary_currency": "ZAR",
+                                "industry": (item.get("category") or {}).get("label", ""),
+                            })
+                    except httpx.HTTPError as error:
+                        logger.warning("Adzuna search failed for title %r/location %r: %s", title, location, error)
+
+        # Query each requested title, not only the first one.
+        for title in titles[:5]:
+            try:
+                response = await client.get(
+                    "https://remotive.com/api/remote-jobs",
+                    params={"search": title},
                 )
-                for bullet in (item.get("responsibilities") or []) + (item.get("achievements") or []):
-                    doc.add_paragraph(bullet, style="List Bullet")
-    if profile.get("certifications"):
-        doc.add_heading("Certifications", 1)
-        doc.add_paragraph(", ".join(profile["certifications"]))
-    stream = BytesIO()
-    doc.save(stream)
-    stream.seek(0)
-    return StreamingResponse(
-        stream,
-        media_type="application/vnd.openxmlformats-officedocument.wordprocessingml.document",
-        headers={"Content-Disposition": 'attachment; filename="tailored_cv.docx"'},
-    )
+                response.raise_for_status()
+                for item in response.json().get("jobs", [])[:60]:
+                    jobs.append({
+                        "source": "Remotive",
+                        "external_id": str(item.get("id", "")),
+                        "title": item.get("title", ""),
+                        "company": item.get("company_name", ""),
+                        "location": item.get("candidate_required_location", "Remote"),
+                        "description": item.get("description", ""),
+                        "url": item.get("url", ""),
+                        "work_arrangement": "Remote",
+                        "employment_type": item.get("job_type", ""),
+                        "salary_min": None,
+                        "salary_max": None,
+                        "salary_currency": "",
+                        "industry": item.get("category", ""),
+                    })
+            except httpx.HTTPError as error:
+                logger.warning("Remotive search failed for title %r: %s", title, error)
+
+            try:
+                response = await client.get(
+                    "https://jobicy.com/api/v2/remote-jobs",
+                    params={"count": 50, "tag": title},
+                )
+                response.raise_for_status()
+                for item in response.json().get("jobs", []):
+                    jobs.append({
+                        "source": "Jobicy",
+                        "external_id": str(item.get("id", "")),
+                        "title": item.get("jobTitle", ""),
+                        "company": item.get("companyName", ""),
+                        "location": item.get("jobGeo", "Remote"),
+                        "description": item.get("jobDescription", ""),
+                        "url": item.get("url", ""),
+                        "work_arrangement": "Remote",
+                        "employment_type": item.get("jobType", ""),
+                        "salary_min": None,
+                        "salary_max": None,
+                        "salary_currency": "",
+                        "industry": item.get("jobIndustry", ""),
+                    })
+            except httpx.HTTPError as error:
+                logger.warning("Jobicy search failed for title %r: %s", title, error)
+
+    unique = []
+    seen = set()
+    for job in jobs:
+        key = (job.get("source"), job.get("external_id") or job.get("url"))
+        if job.get("url") and key not in seen:
+            seen.add(key)
+            unique.append(job)
+    return filter_jobs(unique, prefs)
