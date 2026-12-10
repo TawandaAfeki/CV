@@ -6,7 +6,9 @@ const prefsDefault={job_titles:[],locations:[],work_arrangements:['Remote','Hybr
 export default function App(){
  const [user,setUser]=useState<any>(null),[loading,setLoading]=useState(true),[page,setPage]=useState('Dashboard');
  const [email,setEmail]=useState(''),[password,setPassword]=useState(''),[reset,setReset]=useState(false);
- const [profile,setProfile]=useState<any>(profileDefault),[prefs,setPrefs]=useState<any>(prefsDefault),[jobs,setJobs]=useState<any[]>([]);\n const [qualificationsText,setQualificationsText]=useState('[]'),[employmentText,setEmploymentText]=useState('[]');
+ const [profile,setProfile]=useState<any>(profileDefault),[prefs,setPrefs]=useState<any>(prefsDefault),[jobs,setJobs]=useState<any[]>([]);
+
+const [qualificationsText,setQualificationsText]=useState('[]'),[employmentText,setEmploymentText]=useState('[]');
  const [err,setErr]=useState(''),[msg,setMsg]=useState(''),[busy,setBusy]=useState(false),[users,setUsers]=useState<any[]>([]);
  const [invite,setInvite]=useState({email:'',full_name:''});
  useEffect(()=>{supabase.auth.getSession().then(({data})=>{setUser(data.session?.user||null);setLoading(false)});const {data:{subscription}}=supabase.auth.onAuthStateChange((_e,s)=>setUser(s?.user||null));return()=>subscription.unsubscribe()},[]);
