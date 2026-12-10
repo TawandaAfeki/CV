@@ -117,7 +117,6 @@ async def search(user=Depends(current_user)):
 
     print(f"SEARCH DEBUG: Collected {len(jobs)} jobs", flush=True)
 
-print(f"SEARCH DEBUG: Collected {len(jobs)} jobs", flush=True)
     assessed = []
     for job in jobs:
         assessment = assess_job(job, profile, prefs)
