@@ -56,6 +56,8 @@ async def search(user=Depends(current_user)):
     prefs=client.table("job_preferences").select("*").eq("user_id",user.id).maybe_single().execute().data or {}
     if not prefs.get("job_titles"): raise HTTPException(400,"Add target job titles before searching.")
     jobs=await collect_jobs(prefs); saved=0
+    # Replace the previous search-result set for this user so obsolete global results do not remain.
+    client.table("saved_jobs").delete().eq("user_id",user.id).execute()
     for job in jobs:
         score,matched,missing=score_job(job,profile,prefs)
         row={**job,"user_id":user.id,"match_score":score,"matched_skills":matched,"missing_skills":missing}
