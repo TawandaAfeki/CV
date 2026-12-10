@@ -32,8 +32,15 @@ def _clean_list(values: Iterable[str] | None) -> list[str]:
         values = values.splitlines()
     return [str(v).strip() for v in values if str(v).strip()]
 
-def _normalise(value: str) -> str:
-    return re.sub(r"\s+", " ", (value or "").lower()).strip()
+def _normalise(value):
+    if isinstance(value, list):
+        value = " ".join(str(item) for item in value if item)
+    elif value is None:
+        value = ""
+    else:
+        value = str(value)
+
+    return re.sub(r"\s+", " ", value.lower()).strip()
 
 def _job_text(job: dict) -> str:
     description = html.unescape(re.sub(r"<[^>]+>", " ", job.get("description", "") or ""))
