@@ -296,39 +296,55 @@ async def collect_jobs(prefs: dict) -> list[dict]:
         return []
 
     jobs: list[dict] = []
+    source_counts = {"Adzuna": 0, "Remotive": 0, "Jobicy": 0}
     async with httpx.AsyncClient(timeout=25, follow_redirects=True) as client:
         if ADZUNA_APP_ID and ADZUNA_APP_KEY:
+            # Fetch up to three pages per title/location combination. This broadens
+            # discovery while keeping each individual search bounded.
             for title in titles[:5]:
                 for location in locations[:3]:
-                    try:
-                        response = await client.get(
-                            "https://api.adzuna.com/v1/api/jobs/za/search/1",
-                            params={
-                                "app_id": ADZUNA_APP_ID, "app_key": ADZUNA_APP_KEY,
-                                "results_per_page": 50, "what": title, "where": location,
-                            },
-                        )
-                        response.raise_for_status()
-                        for item in response.json().get("results", []):
-                            jobs.append({
-                                "source": "Adzuna",
-                                "external_id": str(item.get("id", "")),
-                                "title": item.get("title", ""),
-                                "company": (item.get("company") or {}).get("display_name", ""),
-                                "location": (item.get("location") or {}).get("display_name", ""),
-                                "description": item.get("description", ""),
-                                "url": item.get("redirect_url", ""),
-                                "work_arrangement": "",
-                                "employment_type": item.get("contract_type") or item.get("contract_time") or "",
-                                "salary_min": item.get("salary_min"),
-                                "salary_max": item.get("salary_max"),
-                                "salary_currency": "ZAR",
-                                "industry": (item.get("category") or {}).get("label", ""),
-                            })
-                    except httpx.HTTPError as error:
-                        logger.warning("Adzuna search failed for title %r/location %r: %s", title, location, error)
+                    for page in range(1, 4):
+                        try:
+                            response = await client.get(
+                                f"https://api.adzuna.com/v1/api/jobs/za/search/{page}",
+                                params={
+                                    "app_id": ADZUNA_APP_ID,
+                                    "app_key": ADZUNA_APP_KEY,
+                                    "results_per_page": 50,
+                                    "what": title,
+                                    "where": location,
+                                },
+                            )
+                            response.raise_for_status()
+                            page_results = response.json().get("results", [])
+                            for item in page_results:
+                                jobs.append({
+                                    "source": "Adzuna",
+                                    "external_id": str(item.get("id", "")),
+                                    "title": item.get("title", ""),
+                                    "company": (item.get("company") or {}).get("display_name", ""),
+                                    "location": (item.get("location") or {}).get("display_name", ""),
+                                    "description": item.get("description", ""),
+                                    "url": item.get("redirect_url", ""),
+                                    "work_arrangement": "",
+                                    "employment_type": item.get("contract_type") or item.get("contract_time") or "",
+                                    "salary_min": item.get("salary_min"),
+                                    "salary_max": item.get("salary_max"),
+                                    "salary_currency": "ZAR",
+                                    "industry": (item.get("category") or {}).get("label", ""),
+                                })
+                            if len(page_results) < 50:
+                                break
+                        except httpx.HTTPError as error:
+                            logger.warning(
+                                "Adzuna search failed for title %r/location %r/page %s: %s",
+                                title, location, page, error,
+                            )
+                            break
+        else:
+            logger.info("Adzuna skipped: ADZUNA_APP_ID or ADZUNA_APP_KEY is not configured")
 
-        # Query each requested title, not only the first one.
+        # Remotive exposes a search endpoint without the same page parameter used by Adzuna.
         for title in titles[:5]:
             try:
                 response = await client.get(
@@ -380,11 +396,22 @@ async def collect_jobs(prefs: dict) -> list[dict]:
             except httpx.HTTPError as error:
                 logger.warning("Jobicy search failed for title %r: %s", title, error)
 
+    # Deduplicate within this search by provider ID, falling back to URL.
     unique = []
     seen = set()
     for job in jobs:
-        key = (job.get("source"), job.get("external_id") or job.get("url"))
-        if job.get("url") and key not in seen:
+        external_key = job.get("external_id") or job.get("url")
+        key = (job.get("source"), str(external_key or ""))
+        if job.get("url") and external_key and key not in seen:
             seen.add(key)
             unique.append(job)
-    return filter_jobs(unique, prefs)
+            source_counts[job["source"]] = source_counts.get(job["source"], 0) + 1
+
+    filtered = filter_jobs(unique, prefs)
+    filtered_counts = {source: 0 for source in source_counts}
+    for job in filtered:
+        filtered_counts[job.get("source", "Unknown")] = filtered_counts.get(job.get("source", "Unknown"), 0) + 1
+
+    logger.info("Job collection before filters: %s", source_counts)
+    logger.info("Job collection after filters: %s (total=%s)", filtered_counts, len(filtered))
+    return filtered

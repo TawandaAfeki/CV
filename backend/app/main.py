@@ -149,16 +149,27 @@ async def search(user=Depends(current_user)):
             "message": "No sufficiently relevant jobs were found. Your previous results have been kept.",
         }
 
-    # Upsert new results first. Only after successful writes, remove stale results for this user.
+    # Accumulate opportunities: retain all previously discovered jobs and upsert
+    # current listings so changed descriptions/scores are refreshed without duplicates.
     old_rows = (
-        client.table("saved_jobs").select("id,source,external_id")
+        client.table("saved_jobs").select("source,external_id,url")
         .eq("user_id", user.id).execute().data or []
     )
+    existing_keys = {
+        (row.get("source"), str(row.get("external_id") or row.get("url") or ""))
+        for row in old_rows
+    }
+
     saved = 0
-    new_keys = set()
+    newly_discovered = 0
+    processed_keys = set()
     for row in assessed:
         key = (row.get("source"), str(row.get("external_id") or row.get("url") or ""))
-        new_keys.add(key)
+        if key in processed_keys:
+            continue
+        processed_keys.add(key)
+        if key not in existing_keys:
+            newly_discovered += 1
         try:
             result = client.table("saved_jobs").upsert(
                 row, on_conflict="user_id,source,external_id"
@@ -169,24 +180,23 @@ async def search(user=Depends(current_user)):
                 "Could not save job for user %s (source=%s, external_id=%s)",
                 user.id, row.get("source"), row.get("external_id")
             )
-            raise HTTPException(500, "A job result could not be saved. Previous results were retained.")
+            raise HTTPException(500, "A job result could not be saved. Previously saved opportunities were retained.")
 
-    stale_ids = [
-        row["id"] for row in old_rows
-        if (row.get("source"), str(row.get("external_id") or "")) not in new_keys
-        and row.get("id") is not None
-    ]
-    for start in range(0, len(stale_ids), 100):
-        client.table("saved_jobs").delete().in_("id", stale_ids[start:start + 100]).eq(
-            "user_id", user.id
-        ).execute()
-
+    # Deliberately do not delete jobs absent from this provider response.
+    # Providers return partial and changing result sets; absence is not proof a vacancy closed.
     client.table("search_runs").insert({
         "user_id": user.id,
         "search_terms": prefs["job_titles"],
         "results_count": saved,
     }).execute()
-    return {"collected": len(jobs), "saved": saved}
+    return {
+        "collected": len(jobs),
+        "assessed": len(assessed),
+        "saved": saved,
+        "newly_discovered": newly_discovered,
+        "updated": max(saved - newly_discovered, 0),
+        "total_saved_opportunities": len(existing_keys) + newly_discovered,
+    }
 
 @app.get("/admin/users")
 def users(user=Depends(current_user)):
