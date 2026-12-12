@@ -1,6 +1,6 @@
 import {createClient} from '@supabase/supabase-js';
 export const supabase=createClient(import.meta.env.VITE_SUPABASE_URL,import.meta.env.VITE_SUPABASE_ANON_KEY,{auth:{storage:window.sessionStorage,persistSession:true,autoRefreshToken:true,detectSessionInUrl:true}});
-export const API=(import.meta.env.VITE_API_BASE_URL||'').replace(/\\/$/,'');
+export const API=(import.meta.env.VITE_API_BASE_URL||'').replace(/\/$/,'');
 export async function api(path:string,options:RequestInit={}) {
  const {data}=await supabase.auth.getSession(); const token=data.session?.access_token;
  const r=await fetch(API+path,{...options,headers:{'Content-Type':'application/json',...(token?{Authorization:`Bearer ${token}`}:{}) ,...(options.headers||{})}});
