@@ -41,28 +41,43 @@ function Stat({label,value}:any){return <div className="stat"><small>{label}</sm
 function Panel({title,children,action}:any){return <section className="panel"><div className="panel-head"><h2>{title}</h2>{action}</div>{children}</section>}
 function Field({label,children,wide}:any){return <label className={`field ${wide?'wide':''}`}><span>{label}</span>{children}</label>}
 function Empty({children}:any){return <div className="empty"><BriefcaseBusiness/><p>{children}</p></div>}
+function formatJobLocation(value:any){
+ if(Array.isArray(value)){
+  const countries=value.map((v:any)=>String(v).trim()).filter(Boolean);
+  const hasSouthAfrica=countries.some((c:string)=>c.toLowerCase()==='south africa');
+  if(countries.length>5)return hasSouthAfrica?'South Africa, *':'*';
+  return countries.join(', ')||'—';
+ }
+ const raw=String(value??'').trim();
+ if(!raw)return '—';
+ try{
+  const parsed=JSON.parse(raw);
+  if(Array.isArray(parsed))return formatJobLocation(parsed);
+ }catch{}
+ if(raw.startsWith('[')&&raw.includes('"')){
+  const countries=raw.match(/"([^"]+)"/g)?.map((x:string)=>x.slice(1,-1))||[];
+  if(countries.length){
+   const hasSouthAfrica=countries.some((c:string)=>c.toLowerCase()==='south africa');
+   if(countries.length>5)return hasSouthAfrica?'South Africa, *':'*';
+   return countries.join(', ');
+  }
+ }
+ return raw;
+}
 function JobList({jobs,download}:any){
- const pageSize=10;
  const [currentPage,setCurrentPage]=useState(1);
+ const pageSize=10;
  const totalPages=Math.max(1,Math.ceil(jobs.length/pageSize));
  const safePage=Math.min(currentPage,totalPages);
- const startIndex=(safePage-1)*pageSize;
- const visibleJobs=jobs.slice(startIndex,startIndex+pageSize);
- useEffect(()=>{setCurrentPage(1)},[jobs.length]);
- function goToPage(nextPage:number){
-  const next=Math.max(1,Math.min(nextPage,totalPages));
-  setCurrentPage(next);
-  document.querySelector('.job-list-pagination')?.scrollIntoView({behavior:'smooth',block:'start'});
- }
- return <>
-  <div className="table-scroll"><table><thead><tr><th>Position</th><th>Company</th><th>Location</th><th>Match</th><th>Missing skills</th><th>Actions</th></tr></thead><tbody>{visibleJobs.map((j:any)=><tr key={j.id}><td><b>{j.title}</b><small>{j.source}</small></td><td>{j.company}</td><td>{j.location}</td><td><span className="match">{j.match_score}%</span></td><td>{(j.missing_skills||[]).slice(0,3).join(', ')||'—'}</td><td><div className="row-actions"><a className="secondary small" href={j.url} target="_blank" rel="noreferrer">View job ↗</a><button className="secondary small" onClick={()=>download(j)}><Download size={13}/> CV</button></div></td></tr>)}</tbody></table></div>
-  {jobs.length>pageSize&&<nav className="job-list-pagination" aria-label="Job match pages">
-   <span className="pagination-summary">Showing {startIndex+1}–{Math.min(startIndex+pageSize,jobs.length)} of {jobs.length} opportunities</span>
-   <div className="pagination-controls">
-    <button type="button" className="secondary small" onClick={()=>goToPage(safePage-1)} disabled={safePage===1}>Previous</button>
-    {Array.from({length:totalPages},(_,i)=>i+1).map(n=><button type="button" key={n} className={n===safePage?'primary small':'secondary small'} aria-current={n===safePage?'page':undefined} onClick={()=>goToPage(n)}>{n}</button>)}
-    <button type="button" className="secondary small" onClick={()=>goToPage(safePage+1)} disabled={safePage===totalPages}>Next</button>
-   </div>
-  </nav>}
- </>;
+ const visibleJobs=jobs.slice((safePage-1)*pageSize,safePage*pageSize);
+ useEffect(()=>{if(currentPage>totalPages)setCurrentPage(totalPages)},[currentPage,totalPages]);
+ const first=jobs.length?(safePage-1)*pageSize+1:0;
+ const last=Math.min(safePage*pageSize,jobs.length);
+ return <><div className="table-scroll"><table><thead><tr><th>Position</th><th>Company</th><th>Location</th><th>Match</th><th>Missing skills</th><th>Actions</th></tr></thead><tbody>{visibleJobs.map((j:any)=>{
+  const fullLocation=Array.isArray(j.location)?j.location.join(', '):String(j.location??'');
+  const displayLocation=formatJobLocation(j.location);
+  return <tr key={j.id}><td><b>{j.title}</b><small>{j.source}</small></td><td>{j.company}</td><td><span title={fullLocation} style={{display:'block',maxWidth:220,overflow:'hidden',textOverflow:'ellipsis',whiteSpace:'nowrap'}}>{displayLocation}</span></td><td><span className="match">{j.match_score}%</span></td><td>{(j.missing_skills||[]).slice(0,3).join(', ')||'—'}</td><td><div className="row-actions"><a className="secondary small" href={j.url} target="_blank" rel="noreferrer">View job ↗</a><button className="secondary small" onClick={()=>download(j)}><Download size={13}/> CV</button></div></td></tr>
+ })}</tbody></table></div>
+ {jobs.length>0&&<div className="job-pagination"><div className="pagination-summary">Showing {first}–{last} of {jobs.length} opportunities</div>{totalPages>1&&<div className="pagination-controls"><button className="secondary small" disabled={safePage===1} onClick={()=>setCurrentPage(p=>Math.max(1,p-1))}>Previous</button>{Array.from({length:totalPages},(_,i)=>i+1).map(n=><button key={n} className={n===safePage?'primary small':'secondary small'} onClick={()=>setCurrentPage(n)}>{n}</button>)}<button className="secondary small" disabled={safePage===totalPages} onClick={()=>setCurrentPage(p=>Math.min(totalPages,p+1))}>Next</button></div>}</div>}
+ </>
 }
