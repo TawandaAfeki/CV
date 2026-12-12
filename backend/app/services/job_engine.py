@@ -1,6 +1,11 @@
 import html
+import asyncio
+import hashlib
+import json
 import logging
+import os
 import re
+import time
 from typing import Iterable
 
 import httpx
@@ -70,23 +75,20 @@ def _is_remote(job: dict) -> bool:
     return any(term in value for term in REMOTE_TERMS)
 
 def _location_is_eligible(job: dict, preferred_locations: list[str]) -> bool:
-    """Reject only clearly incompatible location restrictions; unknown remote scope stays reviewable."""
+    """Require an explicit location match or an explicit worldwide/eligible-region scope."""
     if not preferred_locations:
         return True
     location = _normalise(job.get("location") or "")
     wanted = [_normalise(x) for x in preferred_locations]
     if any(x and (x in location or location in x) for x in wanted):
         return True
-    if _is_remote(job):
-        if any(term in location for term in GLOBAL_TERMS):
-            return True
-        # Generic remote listings do not state candidate-country eligibility.
-        if location in {"remote", "anywhere", "worldwide", "global", "not specified"} or not location:
-            return True
-        # If the source gives a specific different country/region, don't assume eligibility.
-        if any(term in location for term in ("usa", "united states", "canada", "uk", "united kingdom", "europe", "asia", "australia")):
-            return False
-        # Ambiguous regions or labels are retained rather than silently excluded.
+    if not _is_remote(job):
+        return False
+    # Do not treat a generic 'Remote' label as proof that a South African user
+    # can apply. The provider must state an eligible country or broader region.
+    if any(term in location for term in GLOBAL_TERMS):
+        return True
+    if any(term in location for term in ("south africa", "johannesburg", "gauteng", "cape town", "durban", "pretoria")):
         return True
     return False
 
@@ -289,129 +291,330 @@ def score_job(job: dict, profile: dict, prefs: dict):
     result = assess_job(job, profile, prefs)
     return result["score"], result["matched_skills"], result["missing_skills"]
 
+# Public ATS board results are cached per board to avoid fetching the same
+# employer feed for every user search. Cache is process-local and expires after 30m.
+_ATS_CACHE: dict[tuple[str, str], tuple[float, list[dict]]] = {}
+_ATS_CACHE_TTL_SECONDS = 1800
+_QUERY_CACHE: dict[tuple[str, str, str], tuple[float, list[dict]]] = {}
+_QUERY_CACHE_TTL_SECONDS = 900
+_ATS_SEMAPHORE = asyncio.Semaphore(8)
+
+
+def _json_env(name: str) -> list[dict]:
+    """Read a JSON list of employer board definitions from an environment variable."""
+    raw = os.getenv(name, "").strip()
+    if not raw:
+        return []
+    try:
+        value = json.loads(raw)
+        if not isinstance(value, list):
+            raise ValueError("expected a JSON array")
+        return [item for item in value if isinstance(item, dict)]
+    except (json.JSONDecodeError, ValueError) as exc:
+        logger.error("%s must be a valid JSON array of objects: %s", name, exc)
+        return []
+
+
+def _stable_id(value: str) -> str:
+    return hashlib.sha256(value.encode("utf-8")).hexdigest()[:24]
+
+
+def _cache_get(source: str, board: str) -> list[dict] | None:
+    cached = _ATS_CACHE.get((source, board))
+    if not cached:
+        return None
+    created, jobs = cached
+    if time.monotonic() - created > _ATS_CACHE_TTL_SECONDS:
+        _ATS_CACHE.pop((source, board), None)
+        return None
+    return jobs
+
+
+def _cache_set(source: str, board: str, jobs: list[dict]) -> None:
+    _ATS_CACHE[(source, board)] = (time.monotonic(), jobs)
+
+
+async def _fetch_greenhouse_board(client: httpx.AsyncClient, employer: dict) -> list[dict]:
+    board = str(employer.get("board") or employer.get("token") or "").strip()
+    company = str(employer.get("name") or board).strip()
+    if not board:
+        return []
+    cached = _cache_get("Greenhouse", board)
+    if cached is not None:
+        return cached
+    url = f"https://boards-api.greenhouse.io/v1/boards/{board}/jobs"
+    try:
+        async with _ATS_SEMAPHORE:
+            response = await client.get(url, params={"content": "true"})
+        response.raise_for_status()
+        items = response.json().get("jobs", [])
+        jobs = []
+        for item in items:
+            location = (item.get("location") or {}).get("name", "")
+            departments = ", ".join(x.get("name", "") for x in item.get("departments", []) if isinstance(x, dict))
+            jobs.append({
+                "source": "Greenhouse",
+                "external_id": f"{board}:{item.get('id') or _stable_id(item.get('absolute_url', ''))}",
+                "title": item.get("title", ""),
+                "company": company,
+                "location": location,
+                "description": item.get("content", "") or "",
+                "url": item.get("absolute_url", ""),
+                "work_arrangement": "",
+                "employment_type": "",
+                "salary_min": None,
+                "salary_max": None,
+                "salary_currency": "",
+                "industry": departments,
+            })
+        _cache_set("Greenhouse", board, jobs)
+        logger.info("Greenhouse board %s returned %s postings", board, len(jobs))
+        return jobs
+    except (httpx.HTTPError, ValueError, TypeError) as exc:
+        logger.warning("Greenhouse board %s could not be fetched: %s", board, exc)
+        return []
+
+
+async def _fetch_lever_site(client: httpx.AsyncClient, employer: dict) -> list[dict]:
+    site = str(employer.get("site") or employer.get("name_key") or "").strip()
+    company = str(employer.get("name") or site).strip()
+    if not site:
+        return []
+    cached = _cache_get("Lever", site)
+    if cached is not None:
+        return cached
+    url = f"https://api.lever.co/v0/postings/{site}"
+    try:
+        async with _ATS_SEMAPHORE:
+            response = await client.get(url, params={"mode": "json"})
+        response.raise_for_status()
+        items = response.json()
+        jobs = []
+        for item in items if isinstance(items, list) else []:
+            categories = item.get("categories") or {}
+            location = categories.get("location") or item.get("workplaceType") or ""
+            commitment = categories.get("commitment") or ""
+            description = item.get("descriptionPlain") or item.get("description") or ""
+            jobs.append({
+                "source": "Lever",
+                "external_id": f"{site}:{item.get('id') or _stable_id(item.get('hostedUrl', ''))}",
+                "title": item.get("text", ""),
+                "company": company,
+                "location": location,
+                "description": description,
+                "url": item.get("hostedUrl") or item.get("applyUrl") or "",
+                "work_arrangement": item.get("workplaceType", ""),
+                "employment_type": commitment,
+                "salary_min": None,
+                "salary_max": None,
+                "salary_currency": "",
+                "industry": categories.get("team", ""),
+            })
+        _cache_set("Lever", site, jobs)
+        logger.info("Lever site %s returned %s postings", site, len(jobs))
+        return jobs
+    except (httpx.HTTPError, ValueError, TypeError) as exc:
+        logger.warning("Lever site %s could not be fetched: %s", site, exc)
+        return []
+
+
+async def _fetch_jooble(client: httpx.AsyncClient, title: str, location: str) -> list[dict]:
+    api_key = os.getenv("JOOBLE_API_KEY", "").strip()
+    if not api_key:
+        return []
+    # Jooble API keys are issued for a specific country. Configure a South African
+    # key for ZA searches; do not silently send a ZA location to another country's key.
+    country = os.getenv("JOOBLE_COUNTRY", "za").strip().lower()
+    cache_key = ("Jooble", title.casefold(), location.casefold())
+    cached = _QUERY_CACHE.get(cache_key)
+    if cached and time.monotonic() - cached[0] <= _QUERY_CACHE_TTL_SECONDS:
+        return cached[1]
+    url = f"https://jooble.org/api/{api_key}"
+    try:
+        response = await client.post(url, json={
+            "keywords": title,
+            "location": location or "South Africa",
+            "page": 1,
+            "ResultOnPage": 50,
+        })
+        response.raise_for_status()
+        payload = response.json()
+        jobs = []
+        for item in payload.get("jobs", []) if isinstance(payload, dict) else []:
+            link = item.get("link", "")
+            jobs.append({
+                "source": "Jooble",
+                "external_id": str(item.get("id") or _stable_id(link or f"{title}|{item.get('title')}|{item.get('company')}")),
+                "title": item.get("title", ""),
+                "company": item.get("company", ""),
+                "location": item.get("location", ""),
+                "description": item.get("snippet", "") or item.get("description", ""),
+                "url": link,
+                "work_arrangement": "",
+                "employment_type": item.get("type", ""),
+                "salary_min": None,
+                "salary_max": None,
+                "salary_currency": "",
+                "industry": "",
+            })
+        logger.info("Jooble returned %s results for a configured query (%s)", len(jobs), country.upper())
+        _QUERY_CACHE[cache_key] = (time.monotonic(), jobs)
+        return jobs
+    except (httpx.HTTPError, ValueError, TypeError) as exc:
+        # Do not log request URLs because the API key is embedded in the URL.
+        logger.warning("Jooble search failed for title %r: %s", title, exc.__class__.__name__)
+        return []
+
+
+async def _fetch_himalayas(client: httpx.AsyncClient, title: str) -> list[dict]:
+    headers = {}
+    api_key = os.getenv("HIMALAYAS_API_KEY", "").strip()
+    if api_key:
+        headers["Authorization"] = f"Bearer {api_key}"
+    cache_key = ("Himalayas", title.casefold(), "ZA")
+    cached = _QUERY_CACHE.get(cache_key)
+    if cached and time.monotonic() - cached[0] <= _QUERY_CACHE_TTL_SECONDS:
+        return cached[1]
+    params = {"q": title, "country": "ZA", "page": 1}
+    try:
+        response = await client.get(
+            "https://himalayas.app/jobs/api/search", params=params, headers=headers
+        )
+        response.raise_for_status()
+        payload = response.json()
+        items = payload if isinstance(payload, list) else payload.get("jobs", payload.get("results", []))
+        jobs = []
+        for item in items if isinstance(items, list) else []:
+            link = item.get("applicationLink") or item.get("url") or item.get("applicationUrl") or ""
+            guid = item.get("guid") or item.get("id") or _stable_id(link or f"{title}|{item.get('title')}|{item.get('companyName')}")
+            restrictions = item.get("locationRestrictions") or []
+            if isinstance(restrictions, str):
+                restrictions = [restrictions]
+            location_value = item.get("location") or restrictions
+            if not location_value and (item.get("remote") or item.get("isRemote")):
+                location_value = "Worldwide"  # API's empty restriction list means no country restriction.
+            jobs.append({
+                "source": "Himalayas",
+                "external_id": str(guid),
+                "title": item.get("title", ""),
+                "company": item.get("companyName") or item.get("company") or "",
+                "location": location_value or "Unknown",
+                "description": item.get("description") or item.get("excerpt") or "",
+                "url": link,
+                "work_arrangement": "Remote" if item.get("remote") or item.get("isRemote") else "",
+                "employment_type": item.get("employmentType") or item.get("employment_type") or "",
+                "salary_min": item.get("salaryMin"),
+                "salary_max": item.get("salaryMax"),
+                "salary_currency": item.get("salaryCurrency") or "",
+                "industry": item.get("category") or item.get("industry") or "",
+            })
+        logger.info("Himalayas returned %s results for a configured query", len(jobs))
+        _QUERY_CACHE[cache_key] = (time.monotonic(), jobs)
+        return jobs
+    except (httpx.HTTPError, ValueError, TypeError) as exc:
+        logger.warning("Himalayas search failed for title %r: %s", title, exc.__class__.__name__)
+        return []
+
+
 async def collect_jobs(prefs: dict) -> list[dict]:
+    """Collect vacancies from configured providers; matching remains user-profile-specific."""
     titles = _clean_list(prefs.get("job_titles"))
     locations = _clean_list(prefs.get("locations")) or ["South Africa"]
     if not titles:
         return []
 
     jobs: list[dict] = []
-    source_counts = {"Adzuna": 0, "Remotive": 0, "Jobicy": 0}
     async with httpx.AsyncClient(timeout=25, follow_redirects=True) as client:
+        # Adzuna is limited to a small number of query combinations to reduce 429s.
         if ADZUNA_APP_ID and ADZUNA_APP_KEY:
-            # Fetch up to three pages per title/location combination. This broadens
-            # discovery while keeping each individual search bounded.
-            for title in titles[:5]:
-                for location in locations[:3]:
-                    for page in range(1, 4):
-                        try:
-                            response = await client.get(
-                                f"https://api.adzuna.com/v1/api/jobs/za/search/{page}",
-                                params={
-                                    "app_id": ADZUNA_APP_ID,
-                                    "app_key": ADZUNA_APP_KEY,
-                                    "results_per_page": 50,
-                                    "what": title,
-                                    "where": location,
-                                },
-                            )
-                            response.raise_for_status()
-                            page_results = response.json().get("results", [])
-                            for item in page_results:
-                                jobs.append({
-                                    "source": "Adzuna",
-                                    "external_id": str(item.get("id", "")),
-                                    "title": item.get("title", ""),
-                                    "company": (item.get("company") or {}).get("display_name", ""),
-                                    "location": (item.get("location") or {}).get("display_name", ""),
-                                    "description": item.get("description", ""),
-                                    "url": item.get("redirect_url", ""),
-                                    "work_arrangement": "",
-                                    "employment_type": item.get("contract_type") or item.get("contract_time") or "",
-                                    "salary_min": item.get("salary_min"),
-                                    "salary_max": item.get("salary_max"),
-                                    "salary_currency": "ZAR",
-                                    "industry": (item.get("category") or {}).get("label", ""),
-                                })
-                            if len(page_results) < 50:
-                                break
-                        except httpx.HTTPError as error:
-                            logger.warning(
-                                "Adzuna search failed for title %r/location %r/page %s: %s",
-                                title, location, page, error,
-                            )
-                            break
-        else:
-            logger.info("Adzuna skipped: ADZUNA_APP_ID or ADZUNA_APP_KEY is not configured")
+            for title in titles[:3]:
+                for location in locations[:2]:
+                    try:
+                        response = await client.get(
+                            "https://api.adzuna.com/v1/api/jobs/za/search/1",
+                            params={
+                                "app_id": ADZUNA_APP_ID, "app_key": ADZUNA_APP_KEY,
+                                "results_per_page": 30, "what": title, "where": location,
+                            },
+                        )
+                        response.raise_for_status()
+                        for item in response.json().get("results", []):
+                            jobs.append({
+                                "source": "Adzuna", "external_id": str(item.get("id", "")),
+                                "title": item.get("title", ""),
+                                "company": (item.get("company") or {}).get("display_name", ""),
+                                "location": (item.get("location") or {}).get("display_name", ""),
+                                "description": item.get("description", ""),
+                                "url": item.get("redirect_url", ""),
+                                "work_arrangement": "",
+                                "employment_type": item.get("contract_type") or item.get("contract_time") or "",
+                                "salary_min": item.get("salary_min"), "salary_max": item.get("salary_max"),
+                                "salary_currency": "ZAR",
+                                "industry": (item.get("category") or {}).get("label", ""),
+                            })
+                    except httpx.HTTPError as error:
+                        logger.warning("Adzuna search failed for title %r/location %r: %s", title, location, error.__class__.__name__)
 
-        # Remotive exposes a search endpoint without the same page parameter used by Adzuna.
-        for title in titles[:5]:
+        # Search-based sources use each user's own job titles and preferred location.
+        for title_index, title in enumerate(titles[:5]):
             try:
-                response = await client.get(
-                    "https://remotive.com/api/remote-jobs",
-                    params={"search": title},
-                )
+                response = await client.get("https://remotive.com/api/remote-jobs", params={"search": title})
                 response.raise_for_status()
                 for item in response.json().get("jobs", [])[:60]:
                     jobs.append({
-                        "source": "Remotive",
-                        "external_id": str(item.get("id", "")),
-                        "title": item.get("title", ""),
-                        "company": item.get("company_name", ""),
+                        "source": "Remotive", "external_id": str(item.get("id", "")),
+                        "title": item.get("title", ""), "company": item.get("company_name", ""),
                         "location": item.get("candidate_required_location", "Remote"),
-                        "description": item.get("description", ""),
-                        "url": item.get("url", ""),
-                        "work_arrangement": "Remote",
-                        "employment_type": item.get("job_type", ""),
-                        "salary_min": None,
-                        "salary_max": None,
-                        "salary_currency": "",
+                        "description": item.get("description", ""), "url": item.get("url", ""),
+                        "work_arrangement": "Remote", "employment_type": item.get("job_type", ""),
+                        "salary_min": None, "salary_max": None, "salary_currency": "",
                         "industry": item.get("category", ""),
                     })
             except httpx.HTTPError as error:
-                logger.warning("Remotive search failed for title %r: %s", title, error)
+                logger.warning("Remotive search failed for title %r: %s", title, error.__class__.__name__)
 
             try:
-                response = await client.get(
-                    "https://jobicy.com/api/v2/remote-jobs",
-                    params={"count": 50, "tag": title},
-                )
+                response = await client.get("https://jobicy.com/api/v2/remote-jobs", params={"count": 50, "tag": title})
                 response.raise_for_status()
                 for item in response.json().get("jobs", []):
                     jobs.append({
-                        "source": "Jobicy",
-                        "external_id": str(item.get("id", "")),
-                        "title": item.get("jobTitle", ""),
-                        "company": item.get("companyName", ""),
+                        "source": "Jobicy", "external_id": str(item.get("id", "")),
+                        "title": item.get("jobTitle", ""), "company": item.get("companyName", ""),
                         "location": item.get("jobGeo", "Remote"),
-                        "description": item.get("jobDescription", ""),
-                        "url": item.get("url", ""),
-                        "work_arrangement": "Remote",
-                        "employment_type": item.get("jobType", ""),
-                        "salary_min": None,
-                        "salary_max": None,
-                        "salary_currency": "",
+                        "description": item.get("jobDescription", ""), "url": item.get("url", ""),
+                        "work_arrangement": "Remote", "employment_type": item.get("jobType", ""),
+                        "salary_min": None, "salary_max": None, "salary_currency": "",
                         "industry": item.get("jobIndustry", ""),
                     })
             except httpx.HTTPError as error:
-                logger.warning("Jobicy search failed for title %r: %s", title, error)
+                logger.warning("Jobicy search failed for title %r: %s", title, error.__class__.__name__)
 
-    # Deduplicate within this search by provider ID, falling back to URL.
+            # Jooble has a comparatively small daily quota, so cap it at three
+            # user-selected title queries per search. Query cache reduces repeat calls.
+            if title_index < 3:
+                jobs.extend(await _fetch_jooble(client, title, locations[0] if locations else "South Africa"))
+            jobs.extend(await _fetch_himalayas(client, title))
+
+        # Employer board identifiers are curated/configured by the application owner.
+        # Format: GREENHOUSE_BOARDS='[{"name":"Company","board":"board_token"}]'
+        #         LEVER_SITES='[{"name":"Company","site":"site_name"}]'
+        greenhouse_boards = _json_env("GREENHOUSE_BOARDS")
+        lever_sites = _json_env("LEVER_SITES")
+        if greenhouse_boards:
+            results = await asyncio.gather(*[_fetch_greenhouse_board(client, x) for x in greenhouse_boards])
+            for batch in results:
+                jobs.extend(batch)
+        if lever_sites:
+            results = await asyncio.gather(*[_fetch_lever_site(client, x) for x in lever_sites])
+            for batch in results:
+                jobs.extend(batch)
+
     unique = []
     seen = set()
     for job in jobs:
-        external_key = job.get("external_id") or job.get("url")
-        key = (job.get("source"), str(external_key or ""))
-        if job.get("url") and external_key and key not in seen:
+        key = (job.get("source"), job.get("external_id") or job.get("url"))
+        if job.get("url") and key not in seen:
             seen.add(key)
             unique.append(job)
-            source_counts[job["source"]] = source_counts.get(job["source"], 0) + 1
-
-    filtered = filter_jobs(unique, prefs)
-    filtered_counts = {source: 0 for source in source_counts}
-    for job in filtered:
-        filtered_counts[job.get("source", "Unknown")] = filtered_counts.get(job.get("source", "Unknown"), 0) + 1
-
-    logger.info("Job collection before filters: %s", source_counts)
-    logger.info("Job collection after filters: %s (total=%s)", filtered_counts, len(filtered))
-    return filtered
+    logger.info("Job collection complete: %s raw, %s unique before preference filters", len(jobs), len(unique))
+    return filter_jobs(unique, prefs)

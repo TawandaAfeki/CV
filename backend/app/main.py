@@ -189,13 +189,18 @@ async def search(user=Depends(current_user)):
         "search_terms": prefs["job_titles"],
         "results_count": saved,
     }).execute()
+    total_result = (
+        client.table("saved_jobs").select("id", count="exact")
+        .eq("user_id", user.id).execute()
+    )
+    total_saved = getattr(total_result, "count", None)
     return {
         "collected": len(jobs),
         "assessed": len(assessed),
         "saved": saved,
         "newly_discovered": newly_discovered,
         "updated": max(saved - newly_discovered, 0),
-        "total_saved_opportunities": len(existing_keys) + newly_discovered,
+        "total_saved_opportunities": total_saved if total_saved is not None else len(existing_keys) + newly_discovered,
     }
 
 @app.get("/admin/users")
