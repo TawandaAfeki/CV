@@ -2,6 +2,8 @@ from fastapi import FastAPI, Depends, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, EmailStr, Field
+from datetime import datetime, timezone
+import re
 from typing import Optional
 from io import BytesIO
 import logging
@@ -13,7 +15,6 @@ from supabase import create_client
 from app.config import SUPABASE_URL, SUPABASE_SERVICE_ROLE_KEY, FRONTEND_ORIGIN
 from app.auth import current_user, admin_client, require_admin
 from app.services.job_engine import collect_jobs, assess_job
-from app.services.cv_generator import generate_tailored_cv
 
 logger = logging.getLogger(__name__)
 
@@ -59,6 +60,15 @@ class Invite(BaseModel):
 class Access(BaseModel):
     banned: bool
 
+class ApplicationStatus(BaseModel):
+    status: str
+
+    @classmethod
+    def validate_status(cls, value):
+        if value not in {"not_applied", "applied", "response", "interview", "offer"}:
+            raise ValueError("Invalid application status")
+        return value
+
 @app.get("/")
 def root():
     return {"service": "CV Job Finder API", "status": "running"}
@@ -99,6 +109,43 @@ def get_jobs(user=Depends(current_user), limit: int = 100):
         db().table("saved_jobs").select("*").eq("user_id", user.id)
         .order("match_score", desc=True).limit(min(limit, 200)).execute().data or []
     )
+
+@app.patch("/jobs/{job_id}/application-status")
+def update_application_status(job_id: str, payload: ApplicationStatus, user=Depends(current_user)):
+    allowed = {"not_applied", "applied", "response", "interview", "offer"}
+    if payload.status not in allowed:
+        raise HTTPException(400, "Invalid application status.")
+    result = db().table("saved_jobs").update({"application_status": payload.status}).eq(
+        "id", job_id
+    ).eq("user_id", user.id).execute()
+    if not result.data:
+        raise HTTPException(404, "Job not found.")
+    return result.data[0]
+
+@app.get("/documents")
+def get_documents(user=Depends(current_user)):
+    return db().table("generated_cvs").select("id,job_id,job_title,company,filename,created_at").eq(
+        "user_id", user.id
+    ).order("created_at", desc=True).limit(200).execute().data or []
+
+@app.get("/documents/{document_id}/download")
+def download_document(document_id: str, user=Depends(current_user)):
+    client = db()
+    document = client.table("generated_cvs").select("*").eq("id", document_id).eq(
+        "user_id", user.id
+    ).maybe_single().execute().data
+    if not document:
+        raise HTTPException(404, "Document not found.")
+    try:
+        content = client.storage.from_("generated-cvs").download(document["storage_path"])
+        return StreamingResponse(
+            BytesIO(content),
+            media_type="application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+            headers={"Content-Disposition": f'attachment; filename="{document["filename"]}"'},
+        )
+    except Exception:
+        logger.exception("CV download failed")
+        raise HTTPException(500, "Could not download this CV.")
 
 @app.post("/search")
 async def search(user=Depends(current_user)):
@@ -150,12 +197,9 @@ async def search(user=Depends(current_user)):
             "message": "No sufficiently relevant jobs were found. Your previous results have been kept.",
         }
 
-    # Accumulate opportunities: update duplicates, retain previously discovered jobs.
+    # Accumulate results. A job missing from a later provider response is not assumed closed.
     saved = 0
-    new_keys = set()
     for row in assessed:
-        key = (row.get("source"), str(row.get("external_id") or row.get("url") or ""))
-        new_keys.add(key)
         try:
             result = client.table("saved_jobs").upsert(
                 row, on_conflict="user_id,source,external_id"
@@ -229,22 +273,60 @@ def tailored_cv(job_id: str, user=Depends(current_user)):
     profile = (
         client.table("profiles").select("*").eq("id", user.id).maybe_single().execute().data or {}
     )
-    # Generate a fresh document for this exact job and this authenticated user's profile.
-    stream, qa = generate_tailored_cv(profile, job, candidate_email=user.email or "")
-    filename_parts = [profile.get("full_name") or "Candidate", job.get("title") or "CV"]
-    safe_filename = "_".join(
-        "".join(ch for ch in str(part) if ch.isalnum() or ch in " -_").strip().replace(" ", "_")
-        for part in filename_parts
-    )
-    headers = {
-        "Content-Disposition": f'attachment; filename="{safe_filename}.docx"',
-        "X-ATS-Compatibility-Score": str(qa["ats_compatibility_score"]),
-        "X-Job-Alignment-Score": str(qa["job_alignment_score"]),
-        "X-CV-QA-Warnings": " | ".join(qa["warnings"]),
-        "Access-Control-Expose-Headers": "X-ATS-Compatibility-Score, X-Job-Alignment-Score, X-CV-QA-Warnings, Content-Disposition",
-    }
+    doc = Document()
+    doc.styles["Normal"].font.name = "Aptos"
+    doc.styles["Normal"].font.size = Pt(10)
+    doc.add_heading(profile.get("full_name") or "Candidate", 0)
+    doc.add_paragraph(" | ".join(
+        value for value in [user.email, profile.get("phone"), profile.get("location")] if value
+    ))
+    doc.add_heading(profile.get("headline") or "Professional Profile", 1)
+    if profile.get("professional_summary"):
+        doc.add_paragraph(profile["professional_summary"])
+    doc.add_heading("Target role", 1)
+    doc.add_paragraph(f'{job["title"]} | {job["company"]}')
+    if profile.get("skills"):
+        doc.add_heading("Skills", 1)
+        doc.add_paragraph(", ".join(profile["skills"]))
+    for title, key in [("Employment history", "employment_history"), ("Education", "qualifications")]:
+        entries = profile.get(key) or []
+        if entries:
+            doc.add_heading(title, 1)
+            for item in entries:
+                doc.add_heading(
+                    f'{item.get("job_title", item.get("qualification", ""))} | '
+                    f'{item.get("company", item.get("institution", ""))}', 2
+                )
+                for bullet in (item.get("responsibilities") or []) + (item.get("achievements") or []):
+                    doc.add_paragraph(bullet, style="List Bullet")
+    if profile.get("certifications"):
+        doc.add_heading("Certifications", 1)
+        doc.add_paragraph(", ".join(profile["certifications"]))
+    stream = BytesIO()
+    doc.save(stream)
+    content = stream.getvalue()
+    safe_company = re.sub(r"[^A-Za-z0-9_-]+", "_", job.get("company") or "Company").strip("_")
+    filename = f"CV_{safe_company}_{job_id[:8]}.docx"
+    storage_path = f"{user.id}/{datetime.now(timezone.utc).strftime('%Y%m%d%H%M%S%f')}_{filename}"
+    try:
+        client.storage.from_("generated-cvs").upload(
+            storage_path, content,
+            {"content-type": "application/vnd.openxmlformats-officedocument.wordprocessingml.document"},
+        )
+        client.table("generated_cvs").insert({
+            "user_id": user.id,
+            "job_id": job_id,
+            "job_title": job.get("title") or "",
+            "company": job.get("company") or "",
+            "filename": filename,
+            "storage_path": storage_path,
+        }).execute()
+    except Exception:
+        logger.exception("Could not save generated CV for user %s", user.id)
+        raise HTTPException(500, "The CV could not be saved to My Documents. Please try again.")
+    stream.seek(0)
     return StreamingResponse(
         stream,
         media_type="application/vnd.openxmlformats-officedocument.wordprocessingml.document",
-        headers=headers,
+        headers={"Content-Disposition": f'attachment; filename="{filename}"'},
     )
