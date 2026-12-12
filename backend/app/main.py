@@ -13,6 +13,7 @@ from supabase import create_client
 from app.config import SUPABASE_URL, SUPABASE_SERVICE_ROLE_KEY, FRONTEND_ORIGIN
 from app.auth import current_user, admin_client, require_admin
 from app.services.job_engine import collect_jobs, assess_job
+from app.services.cv_generator import generate_tailored_cv
 
 logger = logging.getLogger(__name__)
 
@@ -149,27 +150,12 @@ async def search(user=Depends(current_user)):
             "message": "No sufficiently relevant jobs were found. Your previous results have been kept.",
         }
 
-    # Accumulate opportunities: retain all previously discovered jobs and upsert
-    # current listings so changed descriptions/scores are refreshed without duplicates.
-    old_rows = (
-        client.table("saved_jobs").select("source,external_id,url")
-        .eq("user_id", user.id).execute().data or []
-    )
-    existing_keys = {
-        (row.get("source"), str(row.get("external_id") or row.get("url") or ""))
-        for row in old_rows
-    }
-
+    # Accumulate opportunities: update duplicates, retain previously discovered jobs.
     saved = 0
-    newly_discovered = 0
-    processed_keys = set()
+    new_keys = set()
     for row in assessed:
         key = (row.get("source"), str(row.get("external_id") or row.get("url") or ""))
-        if key in processed_keys:
-            continue
-        processed_keys.add(key)
-        if key not in existing_keys:
-            newly_discovered += 1
+        new_keys.add(key)
         try:
             result = client.table("saved_jobs").upsert(
                 row, on_conflict="user_id,source,external_id"
@@ -180,28 +166,14 @@ async def search(user=Depends(current_user)):
                 "Could not save job for user %s (source=%s, external_id=%s)",
                 user.id, row.get("source"), row.get("external_id")
             )
-            raise HTTPException(500, "A job result could not be saved. Previously saved opportunities were retained.")
+            raise HTTPException(500, "A job result could not be saved. Previous results were retained.")
 
-    # Deliberately do not delete jobs absent from this provider response.
-    # Providers return partial and changing result sets; absence is not proof a vacancy closed.
     client.table("search_runs").insert({
         "user_id": user.id,
         "search_terms": prefs["job_titles"],
         "results_count": saved,
     }).execute()
-    total_result = (
-        client.table("saved_jobs").select("id", count="exact")
-        .eq("user_id", user.id).execute()
-    )
-    total_saved = getattr(total_result, "count", None)
-    return {
-        "collected": len(jobs),
-        "assessed": len(assessed),
-        "saved": saved,
-        "newly_discovered": newly_discovered,
-        "updated": max(saved - newly_discovered, 0),
-        "total_saved_opportunities": total_saved if total_saved is not None else len(existing_keys) + newly_discovered,
-    }
+    return {"collected": len(jobs), "saved": saved}
 
 @app.get("/admin/users")
 def users(user=Depends(current_user)):
@@ -257,40 +229,22 @@ def tailored_cv(job_id: str, user=Depends(current_user)):
     profile = (
         client.table("profiles").select("*").eq("id", user.id).maybe_single().execute().data or {}
     )
-    doc = Document()
-    doc.styles["Normal"].font.name = "Aptos"
-    doc.styles["Normal"].font.size = Pt(10)
-    doc.add_heading(profile.get("full_name") or "Candidate", 0)
-    doc.add_paragraph(" | ".join(
-        value for value in [user.email, profile.get("phone"), profile.get("location")] if value
-    ))
-    doc.add_heading(profile.get("headline") or "Professional Profile", 1)
-    if profile.get("professional_summary"):
-        doc.add_paragraph(profile["professional_summary"])
-    doc.add_heading("Target role", 1)
-    doc.add_paragraph(f'{job["title"]} | {job["company"]}')
-    if profile.get("skills"):
-        doc.add_heading("Skills", 1)
-        doc.add_paragraph(", ".join(profile["skills"]))
-    for title, key in [("Employment history", "employment_history"), ("Education", "qualifications")]:
-        entries = profile.get(key) or []
-        if entries:
-            doc.add_heading(title, 1)
-            for item in entries:
-                doc.add_heading(
-                    f'{item.get("job_title", item.get("qualification", ""))} | '
-                    f'{item.get("company", item.get("institution", ""))}', 2
-                )
-                for bullet in (item.get("responsibilities") or []) + (item.get("achievements") or []):
-                    doc.add_paragraph(bullet, style="List Bullet")
-    if profile.get("certifications"):
-        doc.add_heading("Certifications", 1)
-        doc.add_paragraph(", ".join(profile["certifications"]))
-    stream = BytesIO()
-    doc.save(stream)
-    stream.seek(0)
+    # Generate a fresh document for this exact job and this authenticated user's profile.
+    stream, qa = generate_tailored_cv(profile, job, candidate_email=user.email or "")
+    filename_parts = [profile.get("full_name") or "Candidate", job.get("title") or "CV"]
+    safe_filename = "_".join(
+        "".join(ch for ch in str(part) if ch.isalnum() or ch in " -_").strip().replace(" ", "_")
+        for part in filename_parts
+    )
+    headers = {
+        "Content-Disposition": f'attachment; filename="{safe_filename}.docx"',
+        "X-ATS-Compatibility-Score": str(qa["ats_compatibility_score"]),
+        "X-Job-Alignment-Score": str(qa["job_alignment_score"]),
+        "X-CV-QA-Warnings": " | ".join(qa["warnings"]),
+        "Access-Control-Expose-Headers": "X-ATS-Compatibility-Score, X-Job-Alignment-Score, X-CV-QA-Warnings, Content-Disposition",
+    }
     return StreamingResponse(
         stream,
         media_type="application/vnd.openxmlformats-officedocument.wordprocessingml.document",
-        headers={"Content-Disposition": 'attachment; filename="tailored_cv.docx"'},
+        headers=headers,
     )
