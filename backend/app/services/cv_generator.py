@@ -26,13 +26,29 @@ def _text(value: Any) -> str:
 
 
 def _as_list(value: Any) -> list:
+    """Return one item per entered line, including newline-delimited strings inside arrays.
+
+    Some older profile records contain a list whose first element is a complete
+    multiline textarea value. Split those lines rather than collapsing the
+    entire textarea into one competency.
+    """
     if value is None:
         return []
-    if isinstance(value, list):
-        return value
-    if isinstance(value, str):
-        return [line.strip(" •\t-") for line in value.splitlines() if line.strip(" •\t-")]
-    return []
+
+    raw_items = value if isinstance(value, (list, tuple, set)) else [value]
+    result = []
+    for item in raw_items:
+        if isinstance(item, str):
+            # A line is ONE complete item, regardless of word count.
+            # Never split a competency on spaces.
+            result.extend(
+                line.strip(" •	-")
+                for line in item.splitlines()
+                if line.strip(" •	-")
+            )
+        elif item is not None:
+            result.append(item)
+    return result
 
 
 def _tokens(value: str) -> set[str]:
@@ -149,7 +165,7 @@ def _add_competency_grid(doc: Document, values: list[str]) -> None:
     section = doc.sections[0]
     usable_width = section.page_width - section.left_margin - section.right_margin
     total_twips = int(usable_width / 635)  # EMU to twips
-    col_twips = int(total_twips / columns)
+    col_twips = total_twips // columns
     tbl_pr = table._tbl.tblPr
     tbl_w = tbl_pr.find(qn("w:tblW"))
     if tbl_w is None:
@@ -174,14 +190,14 @@ def _add_competency_grid(doc: Document, values: list[str]) -> None:
 
     _remove_table_borders(table)
     for col in table.columns:
-        col.width = Inches(usable_width / 914400 / columns)
+        col.width = Inches(col_twips / 1440)
 
     # Fill each row from left to right: one competency in each of four
     # equally sized columns. Continue on the next row after four entries.
     for index, value in enumerate(values):
         row_index, col_index = divmod(index, columns)
         cell = table.cell(row_index, col_index)
-        cell.width = Inches(usable_width / 914400 / columns)
+        cell.width = Inches(col_twips / 1440)
         _set_cell_margins(cell, top=10, start=20, bottom=10, end=35)
         p = cell.paragraphs[0]
         p.paragraph_format.space_after = Pt(1)
