@@ -14,23 +14,45 @@
 .text-danger{border:0;background:transparent;color:#b54747;font-size:11px;font-weight:700;padding:5px 7px}
 
 
-/* Application status control styled to match the existing action buttons. */
-table select.application-status,.application-status {
- -webkit-appearance:none!important;-moz-appearance:none!important;appearance:none!important;
- display:inline-flex!important;align-items:center!important;min-width:145px!important;max-width:180px!important;min-height:38px!important;
- padding:8px 34px 8px 11px!important;border:1px solid #dfe6f5!important;border-radius:8px!important;
- background-color:#edf1fb!important;
- background-image:url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='12' height='12' viewBox='0 0 24 24' fill='none' stroke='%234962b4' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='m6 9 6 6 6-6'/%3E%3C/svg%3E")!important;
- background-repeat:no-repeat!important;background-position:right 11px center!important;color:#4962b4!important;
- font:700 11px 'DM Sans',sans-serif!important;line-height:1.2!important;cursor:pointer!important;box-shadow:none!important;outline:none!important;
+/* Application status dropdown: match the rounded blue action buttons. */
+table td select.application-status {
+  -webkit-appearance: none !important;
+  -moz-appearance: none !important;
+  appearance: none !important;
+  display: inline-block !important;
+  width: auto !important;
+  min-width: 145px !important;
+  max-width: 180px !important;
+  min-height: 38px !important;
+  padding: 8px 34px 8px 11px !important;
+  border: 1px solid #dfe6f5 !important;
+  border-radius: 8px !important;
+  background-color: #edf1fb !important;
+  background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='12' height='12' viewBox='0 0 24 24' fill='none' stroke='%234962b4' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='m6 9 6 6 6-6'/%3E%3C/svg%3E") !important;
+  background-repeat: no-repeat !important;
+  background-position: right 11px center !important;
+  color: #4962b4 !important;
+  font-family: 'DM Sans', sans-serif !important;
+  font-size: 11px !important;
+  font-weight: 700 !important;
+  line-height: 1.2 !important;
+  cursor: pointer !important;
+  box-shadow: none !important;
+  outline: none !important;
 }
-table select.application-status:hover,.application-status:hover{border-color:#aebce8!important;background-color:#e7edfc!important}
-table select.application-status:focus,.application-status:focus{border-color:#7189e8!important;box-shadow:0 0 0 3px #526fe41c!important}
-.application-status.status-applied{background-color:#eaf2ff!important;color:#365fa8!important}
-.application-status.status-response{background-color:#fff6e6!important;color:#94651b!important}
-.application-status.status-interview{background-color:#f1edff!important;color:#6747a8!important}
-.application-status.status-offer{background-color:#e8f8f0!important;color:#16734f!important}
-.application-status option{background:#fff;color:#263650;font-weight:500}
+table td select.application-status:hover {
+  border-color: #aebce8 !important;
+  background-color: #e7edfc !important;
+}
+table td select.application-status:focus-visible {
+  border-color: #7189e8 !important;
+  box-shadow: 0 0 0 3px #526fe41c !important;
+}
+table td select.application-status.status-applied { background-color: #eaf2ff !important; color: #365fa8 !important; }
+table td select.application-status.status-response { background-color: #fff6e6 !important; color: #94651b !important; }
+table td select.application-status.status-interview { background-color: #f1edff !important; color: #6747a8 !important; }
+table td select.application-status.status-offer { background-color: #e8f8f0 !important; color: #16734f !important; }
+table td select.application-status option { background: #fff; color: #263650; font-weight: 500; }
 
 @media(max-width:650px){.repeat-grid{grid-template-columns:1fr}.repeat-grid .field.wide{grid-column:auto}.section-title-row{align-items:flex-start}}
 

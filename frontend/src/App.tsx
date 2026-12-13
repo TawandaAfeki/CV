@@ -1,3 +1,4 @@
+import './style.css';
 import {useEffect,useState} from 'react';
 import {supabase,api,lines} from './lib';
 import {BriefcaseBusiness,LayoutDashboard,UserRound,Search,FileText,ShieldCheck,LogOut,Menu,UploadCloud,RefreshCw,Download} from 'lucide-react';
