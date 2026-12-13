@@ -231,7 +231,7 @@ def _add_bullet(doc: Document, text: str) -> None:
     p.paragraph_format.left_indent = Inches(0.22)
     p.paragraph_format.first_line_indent = Inches(-0.14)
     p.paragraph_format.space_after = Pt(0)
-    p.paragraph_format.line_spacing = 1.0
+    p.paragraph_format.line_spacing = 1.15
     run = p.add_run(text)
     run.font.name = "Arial"
     run.font.size = Pt(8.5)
@@ -378,9 +378,10 @@ def generate_tailored_cv(
     normal.font.name = "Arial"
     normal.font.size = Pt(9.5)
     normal.paragraph_format.space_after = Pt(2)
-    normal.paragraph_format.line_spacing = 1.0
+    normal.paragraph_format.line_spacing = 1.15
     doc.styles["List Bullet"].font.name = "Arial"
     doc.styles["List Bullet"].font.size = Pt(9.5)
+    doc.styles["List Bullet"].paragraph_format.line_spacing = 1.15
 
     name_p = doc.add_paragraph()
     name_p.alignment = WD_ALIGN_PARAGRAPH.CENTER
