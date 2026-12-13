@@ -340,6 +340,9 @@ def _experience_fit(job_text: str, profile: dict) -> float | None:
 def assess_job(job: dict, profile: dict, prefs: dict) -> dict:
     """Return an explainable, profession-independent suitability assessment."""
     text = _job_text(job)
+    # Shared token set used for industry matching. Keep this alongside the
+    # advert text so every assessment path has the same source vocabulary.
+    job_words = tokens(text)
     target_titles = _clean_list(prefs.get("job_titles"))
     title_fit = _title_fit(job.get("title", ""), target_titles)
 
