@@ -179,16 +179,127 @@ def _title_fit(job_title: str, target_titles: list[str]) -> float:
         best = max(best, 0.7 * recall + 0.3 * overlap)
     return min(1.0, best)
 
-def _skill_matches(profile: dict, job_words: set[str]) -> tuple[list[str], list[str], float]:
-    skills = _clean_list(profile.get("skills"))
+# Broad, cross-professional vocabulary used to identify skills explicitly mentioned
+# in vacancy text. This is deliberately not derived from the candidate's own skills.
+# Additions should be evidence-based and profession-neutral where possible.
+SKILL_TERMS = {
+    "Account Management": ["account management", "key account management"],
+    "Agile": ["agile", "agile methodology", "scrum"],
+    "Analytical Thinking": ["analytical thinking", "analytical skills"],
+    "Artificial Intelligence": ["artificial intelligence", "\bAI\b"],
+    "Auditing": ["auditing", "audit"],
+    "Automation": ["automation", "process automation", "workflow automation"],
+    "Budgeting": ["budgeting", "budget management"],
+    "Business Analysis": ["business analysis", "business analyst"],
+    "Business Intelligence": ["business intelligence"],
+    "Business Development": ["business development"],
+    "Change Management": ["change management"],
+    "Client Relationship Management": ["client relationship management", "customer relationship management", "CRM"],
+    "Cloud Computing": ["cloud computing", "cloud platforms"],
+    "Coaching": ["coaching", "staff coaching"],
+    "Communication": ["communication skills", "verbal communication", "written communication"],
+    "Compliance": ["compliance", "regulatory compliance"],
+    "Continuous Improvement": ["continuous improvement", "process improvement"],
+    "Critical Thinking": ["critical thinking"],
+    "Customer Service": ["customer service", "customer support"],
+    "Cybersecurity": ["cybersecurity", "cyber security", "information security"],
+    "Data Analysis": ["data analysis", "data analytics"],
+    "Data Engineering": ["data engineering", "data pipelines"],
+    "Data Modelling": ["data modelling", "data modeling"],
+    "Data Visualisation": ["data visualisation", "data visualization"],
+    "Database Management": ["database management", "database administration"],
+    "Decision Making": ["decision making", "decision-making"],
+    "Design Thinking": ["design thinking"],
+    "Digital Marketing": ["digital marketing"],
+    "Documentation": ["documentation", "technical documentation"],
+    "ETL": ["ETL", "extract transform load", "ETL pipelines"],
+    "Financial Analysis": ["financial analysis"],
+    "Financial Modelling": ["financial modelling", "financial modeling"],
+    "Financial Planning": ["financial planning"],
+    "Forecasting": ["forecasting", "financial forecasting"],
+    "Google Analytics": ["google analytics", "GA4"],
+    "Graphic Design": ["graphic design"],
+    "HR Management": ["human resources", "HR management", "talent management"],
+    "Information Technology": ["information technology", "IT support"],
+    "Java": ["java programming", "java developer"],
+    "JavaScript": ["javascript"],
+    "Leadership": ["leadership", "team leadership"],
+    "Machine Learning": ["machine learning"],
+    "Market Research": ["market research"],
+    "Microsoft Excel": ["microsoft excel", "advanced excel", "excel"],
+    "Microsoft Power BI": ["power bi", "microsoft power bi"],
+    "Microsoft PowerPoint": ["microsoft powerpoint", "powerpoint"],
+    "Microsoft Word": ["microsoft word", "word processing"],
+    "Negotiation": ["negotiation", "negotiating"],
+    "Operations Management": ["operations management", "operational management"],
+    "People Management": ["people management", "managing teams"],
+    "Performance Management": ["performance management"],
+    "Presentation Skills": ["presentation skills", "presentations"],
+    "Problem Solving": ["problem solving", "problem-solving"],
+    "Process Mapping": ["process mapping", "business process mapping"],
+    "Product Management": ["product management"],
+    "Programming": ["programming", "software development"],
+    "Project Management": ["project management", "project delivery"],
+    "Python": ["python"],
+    "Quality Assurance": ["quality assurance", "QA testing"],
+    "Research": ["research", "qualitative research", "quantitative research"],
+    "Risk Management": ["risk management", "risk assessment"],
+    "Sales": ["sales", "sales management"],
+    "SQL": ["SQL", "structured query language"],
+    "Stakeholder Management": ["stakeholder management", "stakeholder engagement"],
+    "Strategic Planning": ["strategic planning", "strategy development"],
+    "Teamwork": ["teamwork", "collaboration", "cross-functional collaboration"],
+    "Time Management": ["time management", "prioritisation", "prioritization"],
+    "Training": ["training", "staff training"],
+    "Troubleshooting": ["troubleshooting"],
+    "User Experience": ["user experience", "UX design"],
+    "Vendor Management": ["vendor management", "supplier management"],
+    "Web Development": ["web development"],
+}
+
+
+def _profile_evidence_text(profile: dict) -> str:
+    """Text the candidate has actually supplied in their profile/CV."""
+    parts = [
+        str(profile.get("professional_summary") or ""),
+        " ".join(_clean_list(profile.get("skills"))),
+        " ".join(_clean_list(profile.get("certifications"))),
+        _profile_qualification_text(profile),
+    ]
+    for role in profile.get("employment_history") or []:
+        if isinstance(role, dict):
+            for key in ("job_title", "company", "dates", "responsibilities", "achievements"):
+                value = role.get(key)
+                parts.append(" ".join(_clean_list(value)) if isinstance(value, list) else str(value or ""))
+    return " ".join(parts)
+
+
+def _contains_term(text: str, term: str) -> bool:
+    if term.startswith("\\b"):
+        return re.search(term, text, flags=re.I) is not None
+    return re.search(r"(?<![a-z0-9])" + re.escape(term) + r"(?![a-z0-9])", text, flags=re.I) is not None
+
+
+def _skill_matches(profile: dict, job_text: str) -> tuple[list[str], list[str], float]:
+    """Find skills stated in the vacancy, then compare them with candidate evidence.
+
+    `missing` is now job-ad requirements not evidenced in the candidate profile,
+    never profile skills that happen not to appear in the vacancy.
+    """
+    advert = re.sub(r"<[^>]+>", " ", html.unescape(job_text or ""))
+    candidate = _profile_evidence_text(profile)
+    required = []
+    for label, aliases in SKILL_TERMS.items():
+        if any(_contains_term(advert, alias) for alias in aliases):
+            required.append(label)
     matched, missing = [], []
-    for skill in skills:
-        skill_tokens = tokens(skill)
-        if skill_tokens and skill_tokens.issubset(job_words):
+    for skill in required:
+        aliases = SKILL_TERMS[skill]
+        if any(_contains_term(candidate, alias) for alias in aliases):
             matched.append(skill)
         else:
             missing.append(skill)
-    fit = len(matched) / len(skills) if skills else 0.0
+    fit = len(matched) / len(required) if required else 0.0
     return matched, missing, fit
 
 def _profile_qualification_text(profile: dict) -> str:
@@ -227,7 +338,7 @@ def assess_job(job: dict, profile: dict, prefs: dict) -> dict:
     target_titles = _clean_list(prefs.get("job_titles"))
     title_fit = _title_fit(job.get("title", ""), target_titles)
 
-    matched, missing, skill_fit = _skill_matches(profile, job_words)
+    matched, missing, skill_fit = _skill_matches(profile, job.get("description") or "")
     qualification_text = _profile_qualification_text(profile)
     qualification_tokens = tokens(qualification_text) - STOPWORDS
     job_requirement_tokens = tokens(text) - STOPWORDS
@@ -245,7 +356,7 @@ def assess_job(job: dict, profile: dict, prefs: dict) -> dict:
     # Redistribute weights across dimensions with evidence. Missing job/profile data
     # is omitted, not treated as a perfect match.
     components = [(0.35, title_fit)]
-    if _clean_list(profile.get("skills")):
+    if matched or missing:
         components.append((0.35, skill_fit))
     if qualification_fit is not None:
         components.append((0.10, qualification_fit))
@@ -272,7 +383,7 @@ def assess_job(job: dict, profile: dict, prefs: dict) -> dict:
     if matched:
         reasons.append(f"Matched skills: {', '.join(matched[:6])}.")
     if missing:
-        reasons.append(f"Profile skills not found in the listing: {', '.join(missing[:6])}.")
+        reasons.append(f"Job-ad skills not evidenced in the candidate profile: {', '.join(missing[:6])}.")
     if experience_fit is None:
         reasons.append("The listing does not state a clear years-of-experience requirement.")
     else:

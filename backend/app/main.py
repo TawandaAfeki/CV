@@ -110,10 +110,20 @@ def put_prefs(payload: Preferences, user=Depends(current_user)):
 
 @app.get("/jobs")
 def get_jobs(user=Depends(current_user), limit: int = 100):
-    return (
-        db().table("saved_jobs").select("*").eq("user_id", user.id)
+    client = db()
+    rows = (
+        client.table("saved_jobs").select("*").eq("user_id", user.id)
         .order("match_score", desc=True).limit(min(limit, 200)).execute().data or []
     )
+    profile = client.table("profiles").select("*").eq("id", user.id).maybe_single().execute().data or {}
+    prefs = client.table("job_preferences").select("*").eq("user_id", user.id).maybe_single().execute().data or {}
+    # Recalculate for already-saved jobs as well as newly collected jobs. This fixes
+    # old rows that stored the previous, backwards definition of missing_skills.
+    for row in rows:
+        assessment = assess_job(row, profile, prefs)
+        row["matched_skills"] = assessment["matched_skills"]
+        row["missing_skills"] = assessment["missing_skills"]
+    return rows
 
 @app.patch("/jobs/{job_id}/application-status")
 def update_application_status(job_id: str, payload: ApplicationStatus, user=Depends(current_user)):
@@ -282,8 +292,14 @@ def tailored_cv(job_id: str, payload: CVGenerationRequest, user=Depends(current_
         .maybe_single().execute().data or {}
     )
 
-    # Only accept exact skill labels present in this user's saved assessment for this job.
-    missing = job.get("missing_skills") or []
+    # Recalculate from the actual advert and current profile. Older saved rows may
+    # contain missing_skills from the previous, backwards comparison.
+    prefs = (
+        client.table("job_preferences").select("*").eq("user_id", user.id)
+        .maybe_single().execute().data or {}
+    )
+    assessment = assess_job(job, profile, prefs)
+    missing = assessment.get("missing_skills") or []
     if not isinstance(missing, list):
         missing = []
     allowed = {str(skill).strip().casefold(): str(skill).strip() for skill in missing if str(skill).strip()}
