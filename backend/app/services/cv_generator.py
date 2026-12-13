@@ -150,11 +150,29 @@ def _add_bullet(doc: Document, text: str):
     return p
 
 
-def generate_tailored_cv(profile: dict, job: dict, candidate_email: str = "") -> tuple[BytesIO, dict]:
-    """Return DOCX stream and transparent QA scores for one candidate/job pair."""
+def generate_tailored_cv(
+    profile: dict,
+    job: dict,
+    candidate_email: str = "",
+    confirmed_skills: list[str] | None = None,
+) -> tuple[BytesIO, dict]:
+    """Generate a CV using profile facts plus skills explicitly confirmed by the candidate.
+
+    Confirmed skills are added to Core Skills only. They do not create experience,
+    qualifications, certifications, achievements, or employment claims.
+    """
     job_text = _job_text(job)
     job_tokens = _tokens(job_text)
     skills = [_text(s) for s in _as_list(profile.get("skills")) if _text(s)]
+    # These additions are assertions made by the candidate in the review step.
+    # The API separately validates them against this job's stored missing-skills list.
+    existing_norm = {re.sub(r"\s+", " ", item).casefold() for item in skills}
+    for item in (confirmed_skills or []):
+        cleaned = _text(item)
+        key = re.sub(r"\s+", " ", cleaned).casefold()
+        if cleaned and key not in existing_norm:
+            skills.append(cleaned)
+            existing_norm.add(key)
     ranked_skills = _rank_text_items(skills, job_tokens)
     matched_skills = [s for s in ranked_skills if _tokens(s) & job_tokens]
     unmatched_skills = [s for s in ranked_skills if s not in matched_skills]
@@ -311,6 +329,7 @@ def generate_tailored_cv(profile: dict, job: dict, candidate_email: str = "") ->
         "scores_are_vendor_ats_guarantees": False,
         "checks": required_checks,
         "matched_profile_skills": matched_skills,
+        "candidate_confirmed_skills": [_text(s) for s in (confirmed_skills or [])],
         "job_terms_found_in_profile": sorted(job_tokens & candidate_tokens),
         "job_terms_not_found_in_profile": sorted(job_tokens - candidate_tokens),
         "warnings": [],

@@ -4,6 +4,7 @@ from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, EmailStr, Field
 from datetime import datetime, timezone
 import re
+import time
 from typing import Optional
 from io import BytesIO
 import logging
@@ -15,6 +16,7 @@ from supabase import create_client
 from app.config import SUPABASE_URL, SUPABASE_SERVICE_ROLE_KEY, FRONTEND_ORIGIN
 from app.auth import current_user, admin_client, require_admin
 from app.services.job_engine import collect_jobs, assess_job
+from app.services.cv_generator import generate_tailored_cv
 
 logger = logging.getLogger(__name__)
 
@@ -59,6 +61,9 @@ class Invite(BaseModel):
 
 class Access(BaseModel):
     banned: bool
+
+class CVGenerationRequest(BaseModel):
+    confirmed_skills: list[str] = Field(default_factory=list)
 
 class ApplicationStatus(BaseModel):
     status: str
@@ -261,8 +266,9 @@ def access(uid: str, payload: Access, user=Depends(current_user)):
         logger.exception("User access update failed for %s", uid)
         raise HTTPException(400, "Access update failed. Check the server logs.")
 
-@app.get("/jobs/{job_id}/tailored-cv")
-def tailored_cv(job_id: str, user=Depends(current_user)):
+@app.post("/jobs/{job_id}/tailored-cv")
+def tailored_cv(job_id: str, payload: CVGenerationRequest, user=Depends(current_user)):
+    """Generate and privately save a job-specific CV with candidate-confirmed skills."""
     client = db()
     job = (
         client.table("saved_jobs").select("*").eq("id", job_id)
@@ -270,50 +276,47 @@ def tailored_cv(job_id: str, user=Depends(current_user)):
     )
     if not job:
         raise HTTPException(404, "Job not found.")
+
     profile = (
-        client.table("profiles").select("*").eq("id", user.id).maybe_single().execute().data or {}
+        client.table("profiles").select("*").eq("id", user.id)
+        .maybe_single().execute().data or {}
     )
-    doc = Document()
-    doc.styles["Normal"].font.name = "Aptos"
-    doc.styles["Normal"].font.size = Pt(10)
-    doc.add_heading(profile.get("full_name") or "Candidate", 0)
-    doc.add_paragraph(" | ".join(
-        value for value in [user.email, profile.get("phone"), profile.get("location")] if value
-    ))
-    doc.add_heading(profile.get("headline") or "Professional Profile", 1)
-    if profile.get("professional_summary"):
-        doc.add_paragraph(profile["professional_summary"])
-    doc.add_heading("Target role", 1)
-    doc.add_paragraph(f'{job["title"]} | {job["company"]}')
-    if profile.get("skills"):
-        doc.add_heading("Skills", 1)
-        doc.add_paragraph(", ".join(profile["skills"]))
-    for title, key in [("Employment history", "employment_history"), ("Education", "qualifications")]:
-        entries = profile.get(key) or []
-        if entries:
-            doc.add_heading(title, 1)
-            for item in entries:
-                doc.add_heading(
-                    f'{item.get("job_title", item.get("qualification", ""))} | '
-                    f'{item.get("company", item.get("institution", ""))}', 2
-                )
-                for bullet in (item.get("responsibilities") or []) + (item.get("achievements") or []):
-                    doc.add_paragraph(bullet, style="List Bullet")
-    if profile.get("certifications"):
-        doc.add_heading("Certifications", 1)
-        doc.add_paragraph(", ".join(profile["certifications"]))
-    stream = BytesIO()
-    doc.save(stream)
+
+    # Only accept exact skill labels present in this user's saved assessment for this job.
+    missing = job.get("missing_skills") or []
+    if not isinstance(missing, list):
+        missing = []
+    allowed = {str(skill).strip().casefold(): str(skill).strip() for skill in missing if str(skill).strip()}
+    requested = payload.confirmed_skills or []
+    if len(requested) > 50:
+        raise HTTPException(400, "Please select no more than 50 skills.")
+    confirmed = []
+    seen = set()
+    for skill in requested:
+        key = str(skill).strip().casefold()
+        if key not in allowed:
+            raise HTTPException(400, "One or more selected skills are not in this job's missing-skills list.")
+        if key not in seen:
+            confirmed.append(allowed[key])
+            seen.add(key)
+
+    stream, qa = generate_tailored_cv(
+        profile, job, candidate_email=user.email or "", confirmed_skills=confirmed
+    )
+    filename_parts = [profile.get("full_name") or "Candidate", job.get("title") or "CV"]
+    safe_filename = "_".join(
+        "".join(ch for ch in str(part) if ch.isalnum() or ch in " -_").strip().replace(" ", "_")
+        for part in filename_parts
+    ) or "Tailored_CV"
+    filename = f"{safe_filename}.docx"
+    storage_path = f"{user.id}/{job_id}/{int(time.time())}_{filename}"
     content = stream.getvalue()
-    safe_company = re.sub(r"[^A-Za-z0-9_-]+", "_", job.get("company") or "Company").strip("_")
-    filename = f"CV_{safe_company}_{job_id[:8]}.docx"
-    storage_path = f"{user.id}/{datetime.now(timezone.utc).strftime('%Y%m%d%H%M%S%f')}_{filename}"
     try:
         client.storage.from_("generated-cvs").upload(
             storage_path, content,
-            {"content-type": "application/vnd.openxmlformats-officedocument.wordprocessingml.document"},
+            {"content-type": "application/vnd.openxmlformats-officedocument.wordprocessingml.document", "upsert": "false"},
         )
-        client.table("generated_cvs").insert({
+        inserted = client.table("generated_cvs").insert({
             "user_id": user.id,
             "job_id": job_id,
             "job_title": job.get("title") or "",
@@ -321,12 +324,25 @@ def tailored_cv(job_id: str, user=Depends(current_user)):
             "filename": filename,
             "storage_path": storage_path,
         }).execute()
+        if not inserted.data:
+            raise RuntimeError("Generated CV metadata could not be saved.")
     except Exception:
-        logger.exception("Could not save generated CV for user %s", user.id)
-        raise HTTPException(500, "The CV could not be saved to My Documents. Please try again.")
+        logger.exception("Could not save generated CV for user %s and job %s", user.id, job_id)
+        try:
+            client.storage.from_("generated-cvs").remove([storage_path])
+        except Exception:
+            logger.warning("Could not clean up generated CV object after save failure.")
+        raise HTTPException(500, "The CV was generated but could not be saved to My Documents. Please try again.")
+
     stream.seek(0)
+    headers = {
+        "Content-Disposition": f'attachment; filename="{filename}"',
+        "X-ATS-Compatibility-Score": str(qa["ats_compatibility_score"]),
+        "X-Job-Alignment-Score": str(qa["job_alignment_score"]),
+        "Access-Control-Expose-Headers": "X-ATS-Compatibility-Score, X-Job-Alignment-Score, Content-Disposition",
+    }
     return StreamingResponse(
         stream,
         media_type="application/vnd.openxmlformats-officedocument.wordprocessingml.document",
-        headers={"Content-Disposition": f'attachment; filename="{filename}"'},
+        headers=headers,
     )

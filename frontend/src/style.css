@@ -33,3 +33,25 @@ table select.application-status:focus,.application-status:focus{border-color:#71
 .application-status option{background:#fff;color:#263650;font-weight:500}
 
 @media(max-width:650px){.repeat-grid{grid-template-columns:1fr}.repeat-grid .field.wide{grid-column:auto}.section-title-row{align-items:flex-start}}
+
+
+/* Candidate confirmation step before tailored CV generation. */
+.modal-backdrop{position:fixed;inset:0;background:rgba(15,27,47,.48);display:grid;place-items:center;padding:20px;z-index:1000}
+.cv-review-modal{width:min(560px,100%);max-height:min(85vh,760px);overflow:auto;background:#fff;border:1px solid #e7ebf2;border-radius:14px;padding:24px;box-shadow:0 24px 80px rgba(12,25,48,.22)}
+.cv-modal-head{display:flex;align-items:flex-start;justify-content:space-between;gap:16px}
+.cv-modal-head h2{font:800 21px Manrope;margin:7px 0 5px;color:#243149}
+.cv-modal-head p,.cv-review-note,.cv-no-skills{font-size:12px;line-height:1.6;color:#718096}
+.cv-modal-head p{margin:0}
+.modal-close{border:0;background:#f1f4fa;color:#64748b;border-radius:8px;width:32px;height:32px;font-size:21px;line-height:1}
+.cv-job-context{display:flex;flex-direction:column;gap:3px;margin:18px 0 12px;padding:12px 14px;background:#f7f9fd;border:1px solid #e8edf4;border-radius:9px;font-size:12px;color:#25324a}
+.cv-job-context span{color:#7b899f}
+.cv-review-note{padding:11px 13px;background:#f7f9fd;border-radius:8px;margin:12px 0}
+.cv-skill-list{display:grid;grid-template-columns:1fr 1fr;gap:8px;margin:14px 0}
+.cv-skill-option{display:flex;align-items:center;gap:9px;padding:10px 11px;border:1px solid #e3e9f2;border-radius:8px;font-size:12px;color:#35435a;cursor:pointer}
+.cv-skill-option:has(input:checked){border-color:#9aacef;background:#f1f4ff}
+.cv-skill-option input,.cv-confirmation input{accent-color:#506fe3}
+.cv-no-skills{padding:16px;background:#f7f9fd;border-radius:8px;margin:14px 0}
+.cv-confirmation{display:flex;align-items:flex-start;gap:9px;margin:18px 0 8px;font-size:11px;line-height:1.5;color:#4c5a70}
+.cv-modal-actions{display:flex;justify-content:flex-end;gap:9px;margin-top:20px}
+.cv-modal-actions button:disabled,.modal-close:disabled{opacity:.55;cursor:not-allowed}
+@media(max-width:520px){.cv-review-modal{padding:18px}.cv-skill-list{grid-template-columns:1fr}.cv-modal-actions{flex-direction:column-reverse}.cv-modal-actions button{width:100%}}
