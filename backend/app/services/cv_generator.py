@@ -174,10 +174,11 @@ def _add_competency_grid(doc: Document, values: list[str]) -> None:
     for col in table.columns:
         col.width = Inches(1.8)
 
-    # Fill across each row from left to right, matching the reference resume:
-    # four competencies per row, then continue on the next row.
+    # Fill down each column before moving to the next column.
+    # This matches the reference resume: each column is its own vertical list.
     for index, value in enumerate(values):
-        row_index, col_index = divmod(index, columns)
+        col_index = index // rows
+        row_index = index % rows
         cell = table.cell(row_index, col_index)
         cell.width = Inches(1.8)
         _set_cell_margins(cell, top=10, start=20, bottom=10, end=35)
