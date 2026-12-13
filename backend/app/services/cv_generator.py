@@ -332,9 +332,9 @@ def generate_tailored_cv(
 ) -> tuple[BytesIO, dict]:
     """Generate a tailored CV in the supplied reference resume's visual structure."""
     confirmed = [_text(s) for s in (confirmed_skills or []) if _text(s)]
+    # Core Competencies must come only from the dedicated profile field.
+    # General Skills are separate and must never be substituted.
     core = [_text(s) for s in _as_list(profile.get("core_competencies")) if _text(s)]
-    if not core:
-        core = [_text(s) for s in _as_list(profile.get("skills")) if _text(s)]
     existing = {s.casefold() for s in core}
     for skill in confirmed:
         if skill.casefold() not in existing:
