@@ -41,6 +41,9 @@ class Profile(BaseModel):
     professional_summary: str = ""
     years_experience: float = 0
     skills: list[str] = Field(default_factory=list)
+    core_competencies: list[str] = Field(default_factory=list)
+    technical_proficiency: list[str] = Field(default_factory=list)
+    custom_sections: list[dict] = Field(default_factory=list)
     qualifications: list[dict] = Field(default_factory=list)
     employment_history: list[dict] = Field(default_factory=list)
     certifications: list[str] = Field(default_factory=list)

@@ -77,3 +77,10 @@ table td select.application-status option { background: #fff; color: #263650; fo
 .cv-modal-actions{display:flex;justify-content:flex-end;gap:9px;margin-top:20px}
 .cv-modal-actions button:disabled,.modal-close:disabled{opacity:.55;cursor:not-allowed}
 @media(max-width:520px){.cv-review-modal{padding:18px}.cv-skill-list{grid-template-columns:1fr}.cv-modal-actions{flex-direction:column-reverse}.cv-modal-actions button{width:100%}}
+
+
+/* User-defined CV headings and subheadings */
+.custom-cv-sections{margin-top:8px}
+.custom-subsection{border-top:1px solid #e8edf4;padding:13px 0 8px;margin-top:12px;display:grid;gap:10px}
+.custom-content textarea{min-height:78px}
+.custom-cv-sections>.repeat-card{margin-top:10px}
