@@ -145,8 +145,10 @@ def _add_competency_grid(doc: Document, values: list[str]) -> None:
     table.alignment = 0
     table.allow_autofit = False
 
-    # 7.2 inches of usable page width, divided into four equal columns.
-    total_twips = 7.2 * 1440
+    # Use the section's actual printable width and divide it into four equal columns.
+    section = doc.sections[0]
+    usable_width = section.page_width - section.left_margin - section.right_margin
+    total_twips = int(usable_width / 635)  # EMU to twips
     col_twips = int(total_twips / columns)
     tbl_pr = table._tbl.tblPr
     tbl_w = tbl_pr.find(qn("w:tblW"))
@@ -172,15 +174,14 @@ def _add_competency_grid(doc: Document, values: list[str]) -> None:
 
     _remove_table_borders(table)
     for col in table.columns:
-        col.width = Inches(1.8)
+        col.width = Inches(usable_width / 914400 / columns)
 
-    # Fill down each column before moving to the next column.
-    # This matches the reference resume: each column is its own vertical list.
+    # Fill each row from left to right: one competency in each of four
+    # equally sized columns. Continue on the next row after four entries.
     for index, value in enumerate(values):
-        col_index = index // rows
-        row_index = index % rows
+        row_index, col_index = divmod(index, columns)
         cell = table.cell(row_index, col_index)
-        cell.width = Inches(1.8)
+        cell.width = Inches(usable_width / 914400 / columns)
         _set_cell_margins(cell, top=10, start=20, bottom=10, end=35)
         p = cell.paragraphs[0]
         p.paragraph_format.space_after = Pt(1)
