@@ -250,60 +250,113 @@ def _phrase_present(phrase: str, normalised_text: str) -> bool:
                      normalised_text) is not None
 
 
-def _skill_matches(profile: dict, job_text: str) -> tuple[list[str], list[str], float]:
-    """Compare whole line-item profile skills against skills named in the advert.
 
-    Returns skills present in both, skills required by the advert but absent from
-    the profile, and the proportion of advert skills already represented by the CV.
-    """
-    profile_skills = _clean_list(profile.get("skills"))
-    profile_skills = list(dict.fromkeys(profile_skills))
+def _profile_skill_items(profile: dict) -> list[str]:
+    """Collect whole skill phrases from Skills, Core Competencies and Technical Proficiency."""
+    fields = ("skills", "core_competencies", "technical_proficiency")
+    collected = []
+    seen = set()
+
+    for field in fields:
+        raw = profile.get(field) or []
+        values = raw if isinstance(raw, (list, tuple, set)) else [raw]
+
+        for value in values:
+            if value is None:
+                continue
+            for line in str(value).splitlines():
+                item = line.strip(" •\t-")
+                key = _normalise_skill_phrase(item)
+                if item and key and key not in seen:
+                    collected.append(item)
+                    seen.add(key)
+
+    return collected
+
+
+_SKILL_DISPLAY_OVERRIDES = {
+    "sql": "SQL", "sql server": "SQL Server", "mysql": "MySQL",
+    "postgresql": "PostgreSQL", "power bi": "Power BI", "aws": "AWS",
+    "amazon web services": "Amazon Web Services", "api": "API",
+    "rest api": "REST API", "erp": "ERP", "crm": "CRM",
+    "html": "HTML", "css": "CSS", "javascript": "JavaScript",
+    "typescript": "TypeScript", "matlab": "MATLAB", "rstudio": "RStudio",
+    "r studio": "R Studio", "spss": "SPSS", "sas": "SAS",
+    "qlik": "Qlik", "sap": "SAP", "jira": "Jira", "node.js": "Node.js",
+    "c++": "C++", "c#": "C#",
+}
+
+
+def _display_skill(value: str) -> str:
+    """Capitalise each word while retaining standard product and acronym casing."""
+    cleaned = re.sub(r"\s+", " ", str(value or "")).strip()
+    key = _normalise_skill_phrase(cleaned)
+    if key in _SKILL_DISPLAY_OVERRIDES:
+        return _SKILL_DISPLAY_OVERRIDES[key]
+
+    display = cleaned.lower().title()
+    replacements = {
+        " Sql ": " SQL ", " Aws ": " AWS ", " Api ": " API ",
+        " Erp ": " ERP ", " Crm ": " CRM ", " Html ": " HTML ",
+        " Css ": " CSS ", " Matlab ": " MATLAB ", " Spss ": " SPSS ",
+        " Sas ": " SAS ", " Mysql ": " MySQL ", " Postgresql ": " PostgreSQL ",
+        " Power Bi ": " Power BI ", " Rstudio ": " RStudio ",
+        " Javascript ": " JavaScript ", " Typescript ": " TypeScript ",
+    }
+    padded = f" {display} "
+    for old, new in replacements.items():
+        padded = padded.replace(old, new)
+    return padded.strip()
+
+
+def _skill_matches(profile: dict, job_text: str) -> tuple[list[str], list[str], float]:
+    """Compare advertised skills against all candidate profile skill sections."""
+    profile_skills = _profile_skill_items(profile)
     normalised_job = _normalise_skill_phrase(job_text)
 
-    # Detect only complete, known skill phrases that actually occur in the advert.
-    # Profile entries are also checked as complete phrases, so multi-word skills
-    # such as 'Data Analysis' are treated as one item, not separate tokens.
     advertised = []
     for phrase in JOB_SKILL_PHRASES:
         if _phrase_present(phrase, normalised_job):
             advertised.append(phrase)
 
-    # Also include any exact profile skill phrase that appears in the advert,
-    # even if it is not in the generic vocabulary.
+    # Also recognise exact candidate phrases in the job ad even if they are not
+    # part of the general phrase vocabulary.
     for skill in profile_skills:
         if _phrase_present(skill, normalised_job):
             advertised.append(skill)
 
-    # Deduplicate on normalized whole phrase while retaining readable wording.
     advertised_by_key = {}
     for phrase in advertised:
         key = _normalise_skill_phrase(phrase)
         if key:
             advertised_by_key.setdefault(key, phrase)
 
-    # Avoid counting a short alias as a second skill when it is part of a
-    # more specific detected phrase (for example, SQL inside SQL Server).
+    # Do not count a short alias twice when it is part of a longer detected phrase.
     detected_keys = list(advertised_by_key)
     for short_key in detected_keys:
         for long_key in detected_keys:
             if short_key == long_key or len(long_key) <= len(short_key):
                 continue
-            if re.search(r"(?<![a-z0-9])" + re.escape(short_key) + r"(?![a-z0-9])", long_key):
+            if re.search(
+                r"(?<![a-z0-9])" + re.escape(short_key) + r"(?![a-z0-9])",
+                long_key,
+            ):
                 advertised_by_key.pop(short_key, None)
                 break
 
     profile_by_key = {
         _normalise_skill_phrase(skill): skill
-        for skill in profile_skills if _normalise_skill_phrase(skill)
+        for skill in profile_skills
+        if _normalise_skill_phrase(skill)
     }
 
     matched = []
     missing = []
     for key, advert_phrase in advertised_by_key.items():
         if key in profile_by_key:
-            matched.append(profile_by_key[key])
+            matched.append(_display_skill(profile_by_key[key]))
         else:
-            missing.append(advert_phrase)
+            missing.append(_display_skill(advert_phrase))
 
     fit = len(matched) / len(advertised_by_key) if advertised_by_key else 0.0
     return matched, missing, fit
@@ -340,8 +393,6 @@ def _experience_fit(job_text: str, profile: dict) -> float | None:
 def assess_job(job: dict, profile: dict, prefs: dict) -> dict:
     """Return an explainable, profession-independent suitability assessment."""
     text = _job_text(job)
-    # Shared token set used for industry matching. Keep this alongside the
-    # advert text so every assessment path has the same source vocabulary.
     job_words = tokens(text)
     target_titles = _clean_list(prefs.get("job_titles"))
     title_fit = _title_fit(job.get("title", ""), target_titles)
