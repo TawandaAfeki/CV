@@ -84,3 +84,13 @@ table td select.application-status option { background: #fff; color: #263650; fo
 .custom-subsection{border-top:1px solid #e8edf4;padding:13px 0 8px;margin-top:12px;display:grid;gap:10px}
 .custom-content textarea{min-height:78px}
 .custom-cv-sections>.repeat-card{margin-top:10px}
+
+/* Custom CV sections: keep the section builder visible and clearly actionable. */
+.custom-cv-sections{display:block;min-width:0;margin-top:18px;padding-top:16px;border-top:1px solid #e8edf4}
+.custom-cv-sections .section-title-row{align-items:flex-start}
+.custom-cv-sections .section-title-row>div{min-width:0}
+.custom-cv-sections .section-title-row .form-hint{margin:5px 0 0;font-weight:400;line-height:1.5}
+.custom-section-card{background:#fbfcff;border-color:#dce5f3;margin-top:12px}
+.custom-section-card>.field{margin-top:10px}
+.custom-subsection{border-top:1px solid #e8edf4;padding:13px 0 8px;margin-top:12px;display:grid;gap:10px}
+.custom-content textarea{min-height:74px}

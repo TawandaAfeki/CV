@@ -11,7 +11,7 @@ from io import BytesIO
 from typing import Any
 
 from docx import Document
-from docx.enum.text import WD_ALIGN_PARAGRAPH
+from docx.enum.text import WD_ALIGN_PARAGRAPH, WD_TAB_ALIGNMENT
 from docx.shared import Inches, Pt, RGBColor
 from docx.oxml import OxmlElement
 from docx.oxml.ns import qn
@@ -112,50 +112,112 @@ def _remove_table_borders(table) -> None:
 
 def _add_section_heading(doc: Document, title: str):
     p = doc.add_paragraph()
-    p.paragraph_format.space_before = Pt(9)
-    p.paragraph_format.space_after = Pt(3)
+    p.paragraph_format.space_before = Pt(8)
+    p.paragraph_format.space_after = Pt(4)
     p.paragraph_format.keep_with_next = True
+    pPr = p._p.get_or_add_pPr()
+    pBdr = OxmlElement("w:pBdr")
+    bottom = OxmlElement("w:bottom")
+    bottom.set(qn("w:val"), "single")
+    bottom.set(qn("w:sz"), "6")
+    bottom.set(qn("w:space"), "3")
+    bottom.set(qn("w:color"), "245A91")
+    pBdr.append(bottom)
+    pPr.append(pBdr)
     r = p.add_run(_text(title).upper())
     r.bold = True
     r.font.name = "Arial"
-    r.font.size = Pt(10.5)
-    r.font.color.rgb = RGBColor(31, 48, 73)
+    r.font.size = Pt(10)
+    r.font.color.rgb = RGBColor(36, 80, 128)
     return p
 
 
 def _add_competency_grid(doc: Document, values: list[str]) -> None:
+    """Four balanced columns, matching the reference Core Competencies layout."""
     values = list(dict.fromkeys(_text(v) for v in values if _text(v)))
     if not values:
         return
+
     columns = 4
     rows = (len(values) + columns - 1) // columns
     table = doc.add_table(rows=rows, cols=columns)
     table.autofit = False
+    table.alignment = 0
+    table.allow_autofit = False
+
+    # 7.2 inches of usable page width, divided into four equal columns.
+    total_twips = 7.2 * 1440
+    col_twips = int(total_twips / columns)
+    tbl_pr = table._tbl.tblPr
+    tbl_w = tbl_pr.find(qn("w:tblW"))
+    if tbl_w is None:
+        tbl_w = OxmlElement("w:tblW")
+        tbl_pr.append(tbl_w)
+    tbl_w.set(qn("w:w"), str(int(total_twips)))
+    tbl_w.set(qn("w:type"), "dxa")
+
+    layout = tbl_pr.find(qn("w:tblLayout"))
+    if layout is None:
+        layout = OxmlElement("w:tblLayout")
+        tbl_pr.append(layout)
+    layout.set(qn("w:type"), "fixed")
+
+    grid = table._tbl.tblGrid
+    for child in list(grid):
+        grid.remove(child)
+    for _ in range(columns):
+        grid_col = OxmlElement("w:gridCol")
+        grid_col.set(qn("w:w"), str(col_twips))
+        grid.append(grid_col)
+
     _remove_table_borders(table)
-    usable_width = 7.2
     for col in table.columns:
-        col.width = Inches(usable_width / columns)
+        col.width = Inches(1.8)
+
+    # Fill down each column before moving to the next, so the list is balanced
+    # vertically like the supplied reference rather than leaving a long first column.
     for index, value in enumerate(values):
-        row_index, col_index = divmod(index, columns)
+        col_index = index // rows
+        row_index = index % rows
         cell = table.cell(row_index, col_index)
-        _set_cell_margins(cell)
+        cell.width = Inches(1.8)
+        _set_cell_margins(cell, top=10, start=20, bottom=10, end=35)
         p = cell.paragraphs[0]
         p.paragraph_format.space_after = Pt(1)
-        p.paragraph_format.space_before = Pt(1)
+        p.paragraph_format.space_before = Pt(0)
         p.paragraph_format.keep_together = True
         run = p.add_run(value)
         run.font.name = "Arial"
-        run.font.size = Pt(9)
-    # Ensure the table is followed by a normal paragraph for Word layout stability.
-    doc.add_paragraph().paragraph_format.space_after = Pt(0)
+        run.font.size = Pt(8.5)
 
+    # A blank paragraph after a table keeps subsequent Word sections stable.
+    tail = doc.add_paragraph()
+    tail.paragraph_format.space_after = Pt(0)
+    tail.paragraph_format.space_before = Pt(0)
+
+
+def _add_inline_proficiency(doc: Document, values: list[str]) -> None:
+    """Reference format: a single centred line separated by bullet dots."""
+    values = list(dict.fromkeys(_text(v) for v in values if _text(v)))
+    if not values:
+        return
+    p = doc.add_paragraph()
+    p.alignment = WD_ALIGN_PARAGRAPH.CENTER
+    p.paragraph_format.space_before = Pt(2)
+    p.paragraph_format.space_after = Pt(4)
+    r = p.add_run(" • ".join(values))
+    r.font.name = "Arial"
+    r.font.size = Pt(8.5)
 
 def _add_bullet(doc: Document, text: str) -> None:
     p = doc.add_paragraph(style="List Bullet")
     p.paragraph_format.left_indent = Inches(0.22)
     p.paragraph_format.first_line_indent = Inches(-0.14)
-    p.paragraph_format.space_after = Pt(1)
-    p.add_run(text)
+    p.paragraph_format.space_after = Pt(0)
+    p.paragraph_format.line_spacing = 1.0
+    run = p.add_run(text)
+    run.font.name = "Arial"
+    run.font.size = Pt(8.5)
 
 
 def _add_experience_header(doc: Document, item: dict) -> None:
@@ -163,28 +225,40 @@ def _add_experience_header(doc: Document, item: dict) -> None:
     company = _text(item.get("company"))
     location = _text(item.get("location"))
     dates = _date_range(item)
-    left = " | ".join(x for x in (title, company) if x)
-    right = dates
+
+    # Job title at the left, employment dates aligned to the right margin.
     p = doc.add_paragraph()
-    p.paragraph_format.space_before = Pt(5)
+    p.paragraph_format.space_before = Pt(4)
     p.paragraph_format.space_after = Pt(0)
     p.paragraph_format.keep_with_next = True
-    if left:
-        r = p.add_run(left.upper())
+    p.paragraph_format.tab_stops.add_tab_stop(Inches(7.2), WD_TAB_ALIGNMENT.RIGHT)
+    if title:
+        r = p.add_run(title.upper())
         r.bold = True
         r.font.name = "Arial"
         r.font.size = Pt(9.5)
-    if right:
-        # Right-aligned tab stop keeps dates visually separate without a layout table.
-        p.paragraph_format.tab_stops.add_tab_stop(Inches(6.8), 2)
-        r = p.add_run("\t" + right)
+    if dates:
+        r = p.add_run("\t" + dates)
         r.bold = True
         r.font.name = "Arial"
-        r.font.size = Pt(9)
+        r.font.size = Pt(8.5)
+        r.font.color.rgb = RGBColor(36, 80, 128)
+
+    # Employer is a separate bold line, as in the supplied example.
+    if company:
+        p = doc.add_paragraph()
+        p.paragraph_format.space_after = Pt(0)
+        p.paragraph_format.keep_with_next = True
+        r = p.add_run(company)
+        r.bold = True
+        r.font.name = "Arial"
+        r.font.size = Pt(9.5)
+
     if location:
-        meta = doc.add_paragraph(location)
-        meta.paragraph_format.space_after = Pt(1)
-        meta.paragraph_format.keep_with_next = True
+        p = doc.add_paragraph(location)
+        p.paragraph_format.space_after = Pt(1)
+        p.paragraph_format.keep_with_next = True
+
 
 
 def _add_custom_sections(doc: Document, sections: list) -> None:
@@ -195,6 +269,20 @@ def _add_custom_sections(doc: Document, sections: list) -> None:
         if not heading:
             continue
         _add_section_heading(doc, heading)
+
+        # A section can contain information directly, without requiring a subheading.
+        section_content = section.get("content", "")
+        if isinstance(section_content, str):
+            lines = [line.strip() for line in section_content.splitlines() if line.strip()]
+        else:
+            lines = [_text(line) for line in _as_list(section_content) if _text(line)]
+        for line in lines:
+            if line.startswith(("•", "-")):
+                _add_bullet(doc, line.lstrip("•- ").strip())
+            else:
+                p = doc.add_paragraph(line)
+                p.paragraph_format.space_after = Pt(2)
+
         subheadings = section.get("subheadings") or []
         for sub in subheadings:
             if not isinstance(sub, dict):
@@ -214,13 +302,12 @@ def _add_custom_sections(doc: Document, sections: list) -> None:
                 content_lines = [line.strip() for line in content.splitlines() if line.strip()]
             else:
                 content_lines = [_text(line) for line in _as_list(content) if _text(line)]
-            if len(content_lines) == 1 and not content_lines[0].startswith(("•", "-")):
-                p = doc.add_paragraph(content_lines[0])
-                p.paragraph_format.space_after = Pt(2)
-            else:
-                for line in content_lines:
+            for line in content_lines:
+                if line.startswith(("•", "-")):
                     _add_bullet(doc, line.lstrip("•- ").strip())
-
+                else:
+                    p = doc.add_paragraph(line)
+                    p.paragraph_format.space_after = Pt(2)
 
 def generate_tailored_cv(
     profile: dict,
@@ -240,9 +327,6 @@ def generate_tailored_cv(
             existing.add(skill.casefold())
 
     technical = [_text(s) for s in _as_list(profile.get("technical_proficiency")) if _text(s)]
-    if not technical:
-        # Backwards-compatible fallback for profiles created before this field existed.
-        technical = [_text(s) for s in _as_list(profile.get("skills")) if _text(s)]
 
     employment = _employment_items(profile)
     qualifications = _qualification_items(profile)
@@ -304,8 +388,7 @@ def generate_tailored_cv(
 
     if technical:
         _add_section_heading(doc, "Technical Proficiency")
-        # Intentionally identical four-column grid styling to Core Competencies.
-        _add_competency_grid(doc, technical)
+        _add_inline_proficiency(doc, technical)
 
     if employment:
         _add_section_heading(doc, "Professional Experience")
