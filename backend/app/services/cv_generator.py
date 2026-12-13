@@ -226,40 +226,56 @@ def _add_experience_header(doc: Document, item: dict) -> None:
     location = _text(item.get("location"))
     dates = _date_range(item)
 
-    # Job title at the left, employment dates aligned to the right margin.
-    p = doc.add_paragraph()
-    p.paragraph_format.space_before = Pt(4)
-    p.paragraph_format.space_after = Pt(0)
-    p.paragraph_format.keep_with_next = True
-    p.paragraph_format.tab_stops.add_tab_stop(Inches(7.2), WD_TAB_ALIGNMENT.RIGHT)
+    # Some older profile entries stored "Job Title | Company" in one field.
+    # Split that legacy value when a separate company value is unavailable.
+    if "|" in title:
+        title_parts = [part.strip() for part in title.split("|") if part.strip()]
+        if len(title_parts) >= 2:
+            if not company:
+                title, company = title_parts[0], " | ".join(title_parts[1:])
+            elif title.casefold().endswith((" | " + company).casefold()):
+                title = title[:-(len(company) + 3)].strip()
+
+    # Line 1: job title on the left, dates aligned to the right.
+    title_line = doc.add_paragraph()
+    title_line.paragraph_format.space_before = Pt(4)
+    title_line.paragraph_format.space_after = Pt(0)
+    title_line.paragraph_format.keep_with_next = True
+    title_line.paragraph_format.tab_stops.add_tab_stop(Inches(7.2), WD_TAB_ALIGNMENT.RIGHT)
+
     if title:
-        r = p.add_run(title.upper())
-        r.bold = True
-        r.font.name = "Arial"
-        r.font.size = Pt(9.5)
+        title_run = title_line.add_run(title.upper())
+        title_run.bold = True
+        title_run.font.name = "Arial"
+        title_run.font.size = Pt(9.5)
+
     if dates:
-        r = p.add_run("\t" + dates)
-        r.bold = True
-        r.font.name = "Arial"
-        r.font.size = Pt(8.5)
-        r.font.color.rgb = RGBColor(36, 80, 128)
+        date_run = title_line.add_run("\\t" + dates)
+        date_run.bold = True
+        date_run.font.name = "Arial"
+        date_run.font.size = Pt(8.5)
+        date_run.font.color.rgb = RGBColor(36, 80, 128)
 
-    # Employer is a separate bold line, as in the supplied example.
+    # Line 2: employer name, always in its own paragraph below the job title.
     if company:
-        p = doc.add_paragraph()
-        p.paragraph_format.space_after = Pt(0)
-        p.paragraph_format.keep_with_next = True
-        r = p.add_run(company)
-        r.bold = True
-        r.font.name = "Arial"
-        r.font.size = Pt(9.5)
+        company_line = doc.add_paragraph()
+        company_line.paragraph_format.space_before = Pt(0)
+        company_line.paragraph_format.space_after = Pt(0)
+        company_line.paragraph_format.keep_with_next = True
+        company_run = company_line.add_run(company)
+        company_run.bold = True
+        company_run.font.name = "Arial"
+        company_run.font.size = Pt(9.5)
 
+    # Line 3: location, when supplied.
     if location:
-        p = doc.add_paragraph(location)
-        p.paragraph_format.space_after = Pt(1)
-        p.paragraph_format.keep_with_next = True
-
-
+        location_line = doc.add_paragraph()
+        location_line.paragraph_format.space_before = Pt(0)
+        location_line.paragraph_format.space_after = Pt(1)
+        location_line.paragraph_format.keep_with_next = True
+        location_run = location_line.add_run(location)
+        location_run.font.name = "Arial"
+        location_run.font.size = Pt(9)
 
 def _add_custom_sections(doc: Document, sections: list) -> None:
     for section in sections:
