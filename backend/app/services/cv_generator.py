@@ -174,11 +174,10 @@ def _add_competency_grid(doc: Document, values: list[str]) -> None:
     for col in table.columns:
         col.width = Inches(1.8)
 
-    # Fill down each column before moving to the next, so the list is balanced
-    # vertically like the supplied reference rather than leaving a long first column.
+    # Fill across each row from left to right, matching the reference resume:
+    # four competencies per row, then continue on the next row.
     for index, value in enumerate(values):
-        col_index = index // rows
-        row_index = index % rows
+        row_index, col_index = divmod(index, columns)
         cell = table.cell(row_index, col_index)
         cell.width = Inches(1.8)
         _set_cell_margins(cell, top=10, start=20, bottom=10, end=35)
@@ -250,7 +249,7 @@ def _add_experience_header(doc: Document, item: dict) -> None:
         title_run.font.size = Pt(9.5)
 
     if dates:
-        date_run = title_line.add_run("\\t" + dates)
+        date_run = title_line.add_run("\t" + dates)
         date_run.bold = True
         date_run.font.name = "Arial"
         date_run.font.size = Pt(8.5)
